@@ -1,0 +1,29 @@
+# Local credentials (the bound receipt stays tracked)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+credentials.json
+
+# Durable live state and logs: never version runtime/account data
+.bot-state/
+*.state.json
+*.state.json.lock
+*.log
+
+# Python/editor/build artifacts
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+.DS_Store
+.vscode/
+.idea/
+node_modules/
+output/

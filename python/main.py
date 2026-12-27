@@ -1,375 +1,1056 @@
-"""Live options trading bot starter for predicted-options-all-week-01 (Python 3.13, stdlib only).
+"""Theta Meridian Options: stdlib-only live runner; root main.py is offline.
 
-Runs on your own infrastructure throughout the seven-day race window across five regular NYSE sessions, tagging
-every order with client_order_id "mf1.<commit8>.<n>" for repo-to-tape attribution.
-
-Uses real predicted.gg OpenAPI endpoints only: GET /v1/account, GET /v1/positions,
-and POST /v1/orders (with required asset_class="option" and time_in_force="day").
-Trades single-leg options: Deribit USDC-settled BTC and ETH options (24/7, the default symbols) and US listed
-options named as OCC symbols (regular session only). Because predicted.gg serves no market data feed
-(Decision 4), prices come from Deribit's public ticker API for Deribit symbols, or from PRICE_FEED_URL,
-REFERENCE_PRICES or REFERENCE_PRICE for any symbol (or replace resolve_market_price below).
-
-Required environment variables (never commit keys):
-  PREDICTED_API_URL or CT_API_URL  Base URL of the predicted.gg API (default "https://api.predicted.gg")
-  CT_API_KEY                       API key for your bound predicted.gg agent
-  RACE_COMMIT8                     First 8 hex chars of your submitted git commit SHA
-Optional environment variables:
-  TRADE_SYMBOLS                    Comma-separated symbols (default "BTC_USDC-29JAN27-50000-C,ETH_USDC-29JAN27-1600-P"; US listed options use OCC symbols such as AAPL270115C00200000, with your own quotes)
-  PRICE_FEED_URL                   External JSON price endpoint (supports "{symbol}" placeholder)
-  DERIBIT_API_URL                  Deribit public API base (default "https://www.deribit.com/api/v2/public")
-  REFERENCE_PRICES                 JSON map or "SYM=PRICE,..." caller-supplied prices
-  REFERENCE_PRICE                  Single-symbol fallback reference price
-  POLL_INTERVAL_SEC                Seconds between strategy ticks (default "300")
-  MAX_POSITION_FRAC                Max equity fraction per symbol (default "0.15", tuned for MPPM gamma=10)
-  ONCE                             Set to "1" to run one cycle and exit
+Run with CT_API_KEY on your own host. --public-check never reads that key and
+never calls predicted.gg. All orders are long-option opens or position closes.
 """
-
 from __future__ import annotations
 
-from collections import deque
-from dataclasses import dataclass, field
-from datetime import datetime, timezone
+import argparse
+from dataclasses import dataclass
+from datetime import date, datetime, time as daytime, timezone
+from decimal import Decimal, ROUND_DOWN
+import fcntl
+from http.client import HTTPException
 import json
 import math
 import os
 from pathlib import Path
 import re
-import sys
+import subprocess
+import tempfile
 import time
-from typing import Any
-from urllib.error import HTTPError
-from urllib.parse import quote
-from urllib.request import Request, urlopen
+from urllib.error import HTTPError, URLError
+from urllib.parse import quote as urlquote, urlencode, urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+from zoneinfo import ZoneInfo
 
-# predicted.gg answers 403 to Python's own default user agent.
-USER_AGENT = "predicted-options-all-week-01-starter"
-
-COMMIT8_RE = re.compile(r"^[0-9a-f]{8}$", re.IGNORECASE)
-ASSET_CLASS = "option"
-TIME_IN_FORCE = "day"
-# One Deribit contract is one coin (multiplier 1); one US listed option covers 100 shares (multiplier 100).
-OCC_SYMBOL = re.compile(r"^[A-Z]{1,6}\d{6}[CP]\d{8}$")
-
-
-def unit_multiplier_for(symbol: str) -> int:
-    return 100 if OCC_SYMBOL.fullmatch(symbol.upper()) else 1
-
-
-# Deribit sizes are in coins: minimum 0.01 BTC or 0.1 ETH, in those steps. US listed options are whole contracts.
-QTY_RULES = (("BTC_USDC-", 2, 0.01), ("ETH_USDC-", 1, 0.1))
-DEFAULT_DERIBIT_API_URL = "https://www.deribit.com/api/v2/public"
-# How far the fast average must sit from the slow one, as a fraction, before the bot acts.
-SIGNAL_THRESHOLD = 0.004
+UTC = timezone.utc
+NY = ZoneInfo("America/New_York")
+START = "2026-12-27T18:38:00Z"
+END = "2027-01-04T21:30:00Z"
+DERIBIT = "https://www.deribit.com/api/v2/public"
+ANCHOR_URLS = {"SPY": "https://stockanalysis.com/etf/spy/",
+               "QQQ": "https://stockanalysis.com/etf/qqq/",
+               "AAPL": "https://stockanalysis.com/stocks/aapl/"}
+ANCHOR_CACHE_SECONDS = 300
+US_ATTEMPTS_PER_SESSION = 3
+US_ATTEMPT_INTERVAL = 300
+OCC = re.compile(r"^([A-Z]{1,6})(\d{6})([CP])(\d{8})$")
+CRYPTO_OPTION = re.compile(r"^(BTC|ETH)_USDC-(\d{1,2})([A-Z]{3})(\d{2})-(\d+(?:\.\d+)?)-([CP])$")
+MONTHS = {m: i for i, m in enumerate(
+    ("JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"), 1)}
+TERMINAL = {"filled", "cancelled", "rejected", "expired"}
+MAX_SPREAD = 0.045
 
 
-def qty_rule_for(symbol: str) -> tuple[int, float]:
-    upper = symbol.upper()
-    if OCC_SYMBOL.fullmatch(upper):
-        return 0, 1
-    for prefix, decimals, minimum in QTY_RULES:
-        if upper.startswith(prefix):
-            return decimals, minimum
-    return 2, 0.01
+def utcnow():
+    return datetime.now(UTC)
 
 
-def required_env(*names: str) -> str:
-    for name in names:
-        val = os.environ.get(name, "").strip()
-        if val:
-            return val
-    raise RuntimeError(f"Missing required environment variable: {' or '.join(names)}")
+def instant(value):
+    result = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    if result.tzinfo is None:
+        raise ValueError("UTC timestamps must include a timezone")
+    return result.astimezone(UTC)
 
 
-def api_json(base_url: str, api_key: str, path: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
-    url = f"{base_url.rstrip('/')}{path}"
-    data = None if payload is None else json.dumps(payload).encode("utf-8")
-    method = "GET" if payload is None else "POST"
-    req = Request(
-        url,
-        data=data,
-        method=method,
-        headers={
-            "Accept": "application/json",
-            "User-Agent": USER_AGENT,
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {api_key}",
-        },
-    )
+def number(value, default=0.0):
     try:
-        with urlopen(req, timeout=30) as resp:
-            return json.loads(resp.read().decode("utf-8"))
-    except HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")
-        raise RuntimeError(f"HTTP {exc.code} {path}: {body[:400]}") from exc
+        result = float(value)
+    except (ValueError, TypeError):
+        return default
+    return result if math.isfinite(result) else default
 
 
-def fetch_external_json(url: str) -> dict[str, Any]:
-    req = Request(url, method="GET", headers={"Accept": "application/json"})
-    try:
-        with urlopen(req, timeout=15) as resp:
-            doc = json.loads(resp.read().decode("utf-8"))
-            return doc if isinstance(doc, dict) else {}
-    except HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")
-        raise RuntimeError(f"External price feed HTTP {exc.code}: {body[:200]}") from exc
+def commit8(value=None):
+    if value is None:
+        value = subprocess.check_output(
+            ["git", "rev-parse", "--short=8", "HEAD"],
+            cwd=Path(__file__).resolve().parent.parent, text=True).rstrip("\n")
+    # Do not lowercase, strip, truncate, or otherwise repair a supplied token.
+    if not isinstance(value, str) or re.fullmatch(r"[0-9a-f]{8}", value) is None:
+        raise ValueError("RACE_COMMIT8 must match ^[0-9a-f]{8}$ exactly")
+    return value
 
 
-def parse_reference_prices() -> dict[str, float]:
-    out: dict[str, float] = {}
-    raw = os.environ.get("REFERENCE_PRICES", "").strip()
-    if not raw:
-        return out
-    if raw.startswith("{"):
-        parsed = json.loads(raw)
-        if isinstance(parsed, dict):
-            for key, val in parsed.items():
-                num = float(val)
-                if math.isfinite(num) and num > 0.0:
-                    out[str(key).strip()] = num
-        return out
-    for pair in raw.split(","):
-        if "=" not in pair:
-            continue
-        sym, val = pair.split("=", 1)
-        num = float(val.strip())
-        if sym.strip() and math.isfinite(num) and num > 0.0:
-            out[sym.strip()] = num
-    return out
+def nyse_open(now, regular=False):
+    """Race-window calendar, not a general-purpose NYSE holiday calendar."""
+    local = now.astimezone(NY)
+    if not date(2026, 12, 27) <= local.date() <= date(2027, 1, 4):
+        return False
+    if local.weekday() >= 5 or local.date() == date(2027, 1, 1):
+        return False
+    start, end = (daytime(9, 30), daytime(16)) if regular else (daytime(9, 35), daytime(15, 50))
+    return start <= local.time().replace(tzinfo=None) < end
 
 
-def compute_signal(closes: list[float]) -> int | None:
-    if len(closes) < 12:
-        return None
-    fast = sum(closes[-4:]) / 4.0
-    slow = sum(closes[-12:]) / 12.0
-    if slow <= 0.0:
+def us_entry_window(now):
+    return nyse_open(now) and now.astimezone(NY).time().replace(tzinfo=None) < daytime(15, 35)
+
+
+@dataclass(frozen=True)
+class Contract:
+    symbol: str
+    underlying: str
+    expiry: date
+    kind: str
+    strike: float
+    multiplier: int
+    step: float
+
+
+def contract(symbol):
+    if m := OCC.fullmatch(symbol):
+        root, expiry, kind, strike = m.groups()
+        return Contract(symbol, root, datetime.strptime(expiry, "%y%m%d").date(),
+                        kind, int(strike) / 1000, 100, 1)
+    if m := CRYPTO_OPTION.fullmatch(symbol):
+        root, day, month, year, strike, kind = m.groups()
+        return Contract(symbol, root, date(2000 + int(year), MONTHS[month], int(day)),
+                        kind, float(strike), 1, 0.01 if root == "BTC" else 0.1)
+    raise ValueError("Only OCC and BTC_USDC/ETH_USDC option symbols are allowed")
+
+
+@dataclass(frozen=True)
+class Quote:
+    bid: float
+    ask: float
+    timestamp: float
+    index: float = 0
+    iv: float = 0
+    delta: float = 0
+    source: str = "live"
+
+    @property
+    def mid(self):
+        return (self.bid + self.ask) / 2
+
+    @property
+    def spread(self):
+        if self.bid <= 0 or self.ask < self.bid or not all(
+                math.isfinite(x) for x in (self.bid, self.ask)):
+            return math.inf
+        return (self.ask - self.bid) / self.mid
+
+    def usable(self, now, maximum=MAX_SPREAD):
+        return self.spread <= maximum + 1e-12 and -5 <= now.timestamp() - self.timestamp <= 120
+
+
+def parse_quote(doc, now, deribit=False):
+    if deribit:
+        stamp = number(doc.get("timestamp")) / 1000
+    else:
+        raw = doc.get("timestamp")
+        try:
+            stamp = instant(raw).timestamp() if isinstance(raw, str) else number(raw)
+            if stamp > 1e11:
+                stamp /= 1000
+        except ValueError:
+            stamp = 0
+    return Quote(number(doc.get("best_bid_price" if deribit else "bid")),
+                 number(doc.get("best_ask_price" if deribit else "ask")), stamp,
+                 number(doc.get("index_price", doc.get("underlying_price"))),
+                 number(doc.get("mark_iv")), number(doc.get("greeks", {}).get("delta")))
+
+
+def ema(values, period):
+    value = values[0]
+    alpha = 2 / (period + 1)
+    for item in values[1:]:
+        value += alpha * (item - value)
+    return value
+
+
+def signal(history, q, c, now):
+    """Time-spaced live ticks, never option prices as a proxy for spot trend."""
+    if len(history) < 12 or history[-1][0] - history[0][0] < 600:
         return 0
-    diff = (fast - slow) / slow
-    if diff > SIGNAL_THRESHOLD:
-        return 1
-    if diff < -SIGNAL_THRESHOLD:
-        return -1
-    return 0
+    if (now.timestamp() - history[-1][0] > 120 or
+            any(b[0] - a[0] > 300 for a, b in zip(history, history[1:]))):
+        return 0
+    if not q.usable(now) or q.iv <= 0 or not 0.25 <= abs(q.delta) <= 0.75:
+        return 0
+    ivs = [tick[3] for tick in history[:-1] if tick[3] > 0]
+    if not ivs or q.iv > (sum(ivs) / len(ivs)) * 1.08:
+        return 0
+    prices = [tick[2] for tick in history if tick[2] > 0]
+    if len(prices) < 12:
+        return 0
+    trend = ema(prices, 4) / ema(prices, 12) - 1
+    return 1 if (c.kind == "C" and trend > 0.0005) or (c.kind == "P" and trend < -0.0005) else 0
 
 
-def floor_qty(qty: float, decimals: int) -> str:
-    """A quantity rounded down to `decimals` places, as the decimal string an order takes."""
-    scale = 10**decimals
-    return f"{math.floor(qty * scale + 1e-9) / scale:.{decimals}f}"
+def floor_step(qty, step):
+    return float((Decimal(str(qty)) / Decimal(str(step))).to_integral_value(
+        rounding=ROUND_DOWN) * Decimal(str(step)))
+
+
+def buy_limit(c, q, increment="0.01"):
+    """Quote-backed buys remain at the ask, rounded down to the venue tick."""
+    tick = Decimal(str(increment))
+    if not tick.is_finite() or tick <= 0:
+        raise ValueError("Invalid price increment")
+    price = Decimal(str(q.ask))
+    return (price / tick).to_integral_value(rounding=ROUND_DOWN) * tick
+
+
+def risk_scale(drawdown):
+    return 0 if drawdown >= 0.02 - 1e-12 else (0.5 if drawdown >= 0.01 - 1e-12 else 1)
+
+
+def size(c, ask, equity, gross, current=0, fraction=0.01, scale=1, cash=math.inf):
+    if ask <= 0 or equity <= 0 or scale <= 0:
+        return 0.0
+    # Opening costs use the ask, not the mid; cash leaves a fee buffer.
+    budget = max(0, min(equity * min(fraction, 0.05) * scale - current,
+                        equity * 0.05 * scale - current,
+                        equity * 0.15 * scale - gross, cash * 0.98))
+    qty = floor_step(budget / (ask * c.multiplier), c.step)
+    return min(qty, 1) if c.multiplier == 100 else qty
+
+
+class TransportError(RuntimeError):
+    def __init__(self, status=None):
+        self.status = status
+        super().__init__(f"http_{status}" if status else "network_or_json_error")
+
+
+class NoRedirects(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise TransportError(code)  # Never forward bearer credentials to another origin.
+
+
+def request(url, key="", payload=None, method=None, headers=None):
+    headers = {"Accept": "application/json", "User-Agent": "theta-meridian-options/1.0",
+               **(headers or {})}
+    if key:
+        if urlsplit(url).scheme != "https":
+            raise ValueError("Authenticated API requires HTTPS")
+        headers["Authorization"] = "Bearer " + key
+    if payload is not None:
+        headers["Content-Type"] = "application/json"
+    req = Request(url, data=None if payload is None else json.dumps(payload, allow_nan=False).encode(),
+                  headers=headers, method=method or ("POST" if payload is not None else "GET"))
+    try:
+        with build_opener(NoRedirects()).open(req, timeout=20) as response:
+            doc = json.load(response)
+        if not isinstance(doc, dict) or "error" in doc:
+            raise TransportError()
+        return doc
+    except HTTPError as exc:
+        # Deliberately do not read or log API bodies, URLs, headers or credentials.
+        raise TransportError(exc.code) from None
+    except (URLError, TimeoutError, OSError, ValueError, HTTPException):
+        raise TransportError() from None
+
+
+def parse_anchor(html, underlying):
+    """Read only p/uid from the embedded flat quote object; never execute JS."""
+    match = re.search(r'\bquote:\{([^{}]*)\}', html)
+    if not match:
+        raise TransportError()
+    # Tokenize fields rather than matching text inside quoted strings (u has commas).
+    fields = {}
+    token = re.compile(r'\s*([A-Za-z_][A-Za-z_0-9]*):("(?:[^"\\]|\\.)*"|[^,]+)(?:,|$)')
+    offset = 0
+    body = match.group(1)
+    while offset < len(body):
+        field = token.match(body, offset)
+        if not field or field[1] in fields:
+            raise TransportError()
+        fields[field[1]] = field[2]
+        offset = field.end()
+    try:
+        uid = json.loads(fields.get("uid", "null"))
+    except ValueError:
+        raise TransportError() from None
+    price = number(fields.get("p"))
+    if uid != underlying or price <= 0:
+        raise TransportError()
+    return price
+
+
+def fetch_anchor(underlying):
+    if underlying not in ANCHOR_URLS:
+        raise TransportError()
+    req = Request(ANCHOR_URLS[underlying], headers={"Accept": "text/html",
+                  "User-Agent": "theta-meridian-options/1.0"}, method="GET")
+    try:
+        with build_opener(NoRedirects()).open(req, timeout=20) as response:
+            html = response.read(4_000_001)
+        if len(html) > 4_000_000:
+            raise TransportError()
+        return parse_anchor(html.decode("utf-8"), underlying)
+    except HTTPError as exc:
+        raise TransportError(exc.code) from None
+    except (URLError, TimeoutError, OSError, ValueError, HTTPException):
+        raise TransportError() from None
+
+
+def anchor_fits(anchor, equity, gross, cash):
+    """An estimate, not a market-order execution-price guarantee; retain fee buffer."""
+    values = [number(v, -1) for v in (anchor, equity, gross, cash)]
+    if min(values) < 0 or values[0] == 0 or values[1] == 0:
+        return False
+    price, equity, gross, cash = map(lambda v: Decimal(str(v)), values)
+    cost = price * 100 * Decimal("0.06")
+    return (cost <= equity * Decimal("0.05") and
+            cost + gross <= equity * Decimal("0.15") and cost <= cash * Decimal("0.98"))
+
+
+def near_anchor(c, anchor):
+    anchor = number(anchor)
+    return anchor > 0 and abs(Decimal(str(c.strike)) - Decimal(str(anchor))) <= Decimal(str(anchor)) * Decimal("0.03")
+
+
+@dataclass(frozen=True)
+class USCandidate:
+    contract: Contract
+    quote: Quote | None = None
+    increment: str = "0.01"
+    anchor: float = 0
+
+
+class State:
+    """Single-process lock and atomic, durable write-ahead order journal."""
+    def __init__(self, path):
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.lock = open(str(self.path) + ".lock", "a")
+        try:
+            fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if self.path.exists():
+                self.data = json.loads(self.path.read_text())
+                if (self.data.get("version") != 1 or type(self.data.get("seq")) is not int
+                        or self.data["seq"] < 0):
+                    raise ValueError("Invalid state; refusing to reset order sequence")
+            else:
+                self.data = {"version": 1, "seq": 0, "history": {}, "entries": {},
+                             "fills": {}, "fill_cursor": 0, "paused": False}
+        except Exception:
+            self.lock.close()
+            raise
+
+    def close(self):
+        self.lock.close()
+
+    def save(self):
+        fd, name = tempfile.mkstemp(prefix=self.path.name + ".", dir=self.path.parent)
+        try:
+            with os.fdopen(fd, "w") as out:
+                json.dump(self.data, out, allow_nan=False, separators=(",", ":"))
+                out.flush()
+                os.fsync(out.fileno())
+            os.replace(name, self.path)
+            directory = os.open(self.path.parent, os.O_RDONLY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+        finally:
+            if os.path.exists(name):
+                os.unlink(name)
+
+    def next_id(self, revision):
+        revision = commit8(revision)
+        self.data["seq"] += 1
+        self.save()  # A crash may leave a gap, but never reuses a sequence.
+        return f"mf1.{revision}.{self.data['seq']}"
 
 
 @dataclass
-class PositionInfo:
-    qty: float = 0.0
-    qty_text: str = "0"
-    mark_price: float | None = None
+class Config:
+    base: str = "https://api.predicted.gg"
+    deribit: str = DERIBIT
+    start: datetime = instant(START)
+    end: datetime = instant(END)
+    symbols: tuple = ()
+    underlyings: tuple = ("SPY", "QQQ", "AAPL")
+    price_feed: str = ""
+    references: dict | None = None
+
+    @property
+    def us_source(self):
+        if self.price_feed:
+            return "feed"
+        if self.references:
+            return "reference"
+        return "anchor_market"
+
+    @classmethod
+    def env(cls):
+        raw = os.environ.get("REFERENCE_PRICES", "")
+        refs = json.loads(raw) if raw.startswith("{") else dict(
+            pair.split("=", 1) for pair in raw.split(",") if pair)
+        result = cls(base=os.environ.get("PREDICTED_API_URL", cls.base).rstrip("/"),
+                     deribit=os.environ.get("DERIBIT_API_URL", DERIBIT).rstrip("/"),
+                     start=instant(os.environ.get("RACE_START_UTC", START)),
+                     end=instant(os.environ.get("RACE_END_UTC", END)),
+                     symbols=tuple(s.strip() for s in os.environ.get("TRADE_SYMBOLS", "").split(",") if s.strip()),
+                     underlyings=tuple(s.strip() for s in os.environ.get("US_UNDERLYINGS", "SPY,QQQ,AAPL").split(",") if s.strip()),
+                     price_feed=os.environ.get("PRICE_FEED_URL", ""), references=refs)
+        if result.end <= result.start:
+            raise ValueError("Race end must follow race start")
+        for symbol in result.symbols:
+            contract(symbol)
+        if not all(re.fullmatch(r"[A-Z]{1,6}", s) for s in result.underlyings):
+            raise ValueError("Invalid US_UNDERLYINGS")
+        return result
 
 
-@dataclass
-class BotState:
-    base_url: str
-    api_key: str
-    commit8: str
-    symbols: list[str]
-    max_pos_frac: float
-    price_feed_url: str = ""
-    deribit_api_url: str = DEFAULT_DERIBIT_API_URL
-    reference_prices: dict[str, float] = field(default_factory=dict)
-    reference_price: float | None = None
-    seq: int = 0
-    history: dict[str, deque[float]] = field(default_factory=dict)
+class Market:
+    def __init__(self, config):
+        self.config = config
+        self.last_ticker = 0.0
+        self.anchor_cache = {}
 
-
-def resolve_deribit_price(state: BotState, symbol: str) -> float | None:
-    """Deribit's public ticker: mid of the best bid and ask, or the mark price when only one side quotes."""
-    base = state.deribit_api_url.rstrip("/")
-    url = f"{base}/ticker?instrument_name={quote(symbol, safe='')}"
-    doc = fetch_external_json(url)
-    result = doc.get("result") if isinstance(doc.get("result"), dict) else {}
-    bid_raw = result.get("best_bid_price")
-    ask_raw = result.get("best_ask_price")
-    if bid_raw is not None and ask_raw is not None:
-        bid = float(bid_raw)
-        ask = float(ask_raw)
-        if math.isfinite(bid) and bid > 0.0 and math.isfinite(ask) and ask > 0.0:
-            return (bid + ask) / 2.0
-    mark_raw = result.get("mark_price")
-    if mark_raw is not None:
-        mark = float(mark_raw)
-        if math.isfinite(mark) and mark > 0.0:
-            return mark
-    return None
-
-
-def resolve_market_price(state: BotState, symbol: str, pos: PositionInfo) -> float | None:
-    """Read a caller-supplied, external or Deribit public market price (predicted.gg serves no quotes)."""
-    if state.price_feed_url:
-        url = (
-            state.price_feed_url.replace("{symbol}", quote(symbol, safe=""))
-            if "{symbol}" in state.price_feed_url
-            else state.price_feed_url
-        )
-        doc = fetch_external_json(url)
-        raw_val = doc.get(symbol) or doc.get("mid") or doc.get("last") or doc.get("price") or doc.get("bid")
-        if raw_val is not None:
-            price = float(raw_val)
-            if math.isfinite(price) and price > 0.0:
-                return price
-    ref_map_price = state.reference_prices.get(symbol)
-    if ref_map_price is not None and ref_map_price > 0.0:
-        return ref_map_price
-    if state.reference_price is not None and state.reference_price > 0.0:
-        return state.reference_price
-    if not OCC_SYMBOL.fullmatch(symbol.upper()):
-        deribit_price = resolve_deribit_price(state, symbol)
-        if deribit_price is not None:
-            return deribit_price
-    if pos.mark_price is not None and pos.mark_price > 0.0:
-        return pos.mark_price
-    return None
-
-
-def run_step(state: BotState) -> None:
-    account = api_json(state.base_url, state.api_key, "/v1/account")
-    equity = float(account.get("equity") or 0.0)
-    if not math.isfinite(equity) or equity <= 0.0:
-        raise RuntimeError("Account equity unavailable or non-positive")
-
-    pos_list = api_json(state.base_url, state.api_key, "/v1/positions")
-    positions: dict[str, PositionInfo] = {}
-    for item in pos_list.get("items", []):
-        sym = str(item["symbol"])
-        raw_mark = item.get("mark_price")
-        mark_val = float(raw_mark) if raw_mark is not None else None
-        positions[sym] = PositionInfo(
-            qty=float(item.get("qty") or 0.0),
-            qty_text=str(item.get("qty") or "0"),
-            mark_price=mark_val,
-        )
-
-    for symbol in state.symbols:
-        pos = positions.get(symbol, PositionInfo())
-        price = resolve_market_price(state, symbol, pos)
-        if price is None:
-            ts = datetime.now(timezone.utc).isoformat()
-            print(f"[{ts}] no external price for {symbol}; set PRICE_FEED_URL or REFERENCE_PRICES", file=sys.stderr)
-            continue
-
-        buf = state.history.setdefault(symbol, deque(maxlen=32))
-        buf.append(price)
-        signal = compute_signal(list(buf))
-        if signal is None:
-            continue  # Just started: hold what is open until there is a signal.
-
-        unit_value = price * unit_multiplier_for(symbol)
-        current_value = pos.qty * unit_value
-        target_notional = (equity * state.max_pos_frac) if signal > 0 else 0.0
-        delta_notional = target_notional - current_value
-        if abs(delta_notional) < equity * 0.01:
-            continue
-        qty_decimals, qty_min = qty_rule_for(symbol)
-
-        state.seq += 1
-        client_order_id = f"mf1.{state.commit8}.{state.seq}"
-        if delta_notional > 0.0:
-            buy_qty = floor_qty(delta_notional / unit_value, qty_decimals)
-            if float(buy_qty) < qty_min:
-                continue
-            order_request: dict[str, Any] = {
-                "client_order_id": client_order_id,
-                "symbol": symbol,
-                "asset_class": ASSET_CLASS,
-                "side": "buy",
-                "type": "market",
-                "qty": buy_qty,
-                "time_in_force": TIME_IN_FORCE,
-            }
-            size_desc = buy_qty
+    def anchor(self, underlying):
+        cached = self.anchor_cache.get(underlying)
+        if cached and time.monotonic() - cached[0] < ANCHOR_CACHE_SECONDS:
+            result = cached[1]
         else:
-            sell_qty = (
-                pos.qty_text
-                if target_notional == 0.0
-                else floor_qty(min(pos.qty, abs(delta_notional) / unit_value), qty_decimals)
-            )
-            if float(sell_qty) <= 0.0:
+            try:
+                result = fetch_anchor(underlying)
+            except TransportError as exc:
+                result = exc
+            self.anchor_cache[underlying] = (time.monotonic(), result)
+        if isinstance(result, TransportError):
+            raise TransportError(result.status)
+        return result
+
+    def ticker(self, symbol, now):
+        delay = 1.05 - (time.monotonic() - self.last_ticker)
+        if delay > 0:
+            time.sleep(delay)
+        self.last_ticker = time.monotonic()
+        doc = request(self.config.deribit + "/ticker?" + urlencode({"instrument_name": symbol}))
+        return parse_quote(doc["result"], now, True)
+
+    def universe(self, now):
+        if self.config.symbols:
+            return [contract(s) for s in self.config.symbols if contract(s).multiplier == 1
+                    and contract(s).expiry > self.config.end.date()]
+        doc = request(self.config.deribit + "/get_book_summary_by_currency?currency=USDC&kind=option")
+        groups = {}
+        for row in doc.get("result", []):
+            try:
+                c = contract(row["instrument_name"])
+            except (ValueError, KeyError):
                 continue
-            order_request = {
-                "client_order_id": client_order_id,
-                "symbol": symbol,
-                "asset_class": ASSET_CLASS,
-                "side": "sell",
-                "type": "market",
-                "qty": sell_qty,
-                "time_in_force": TIME_IN_FORCE,
-            }
-            size_desc = order_request["qty"]
+            bid, ask = number(row.get("bid_price")), number(row.get("ask_price"))
+            q = Quote(bid, ask, now.timestamp())
+            index = number(row.get("underlying_price"))
+            if (c.multiplier != 1 or c.expiry <= self.config.end.date() or index <= 0
+                    or not q.usable(now) or not 0.85 <= c.strike / index <= 1.15):
+                continue
+            # Keep both directions and both coins. Jan expiries first, then spread/liquidity.
+            rank = (c.expiry.year != 2027 or c.expiry.month != 1, q.spread,
+                    abs(c.strike / index - 1), -number(row.get("open_interest")))
+            groups.setdefault((c.underlying, c.kind), []).append((rank, c))
+        return [c for rows in groups.values() for _, c in sorted(rows, key=lambda x: x[0])[:3]]
 
+    def us_quote(self, symbol, now):
+        if self.config.price_feed:
+            url = self.config.price_feed.replace("{symbol}", urlquote(symbol, safe=""))
+            try:
+                body = request(url)
+                doc = body.get(symbol, body)
+                if isinstance(doc, dict):
+                    q = parse_quote(doc, now)
+                    if q.usable(now):
+                        return Quote(q.bid, q.ask, q.timestamp, q.index, q.iv, q.delta, "feed")
+            except TransportError:
+                pass
+        doc = (self.config.references or {}).get(symbol)
+        if isinstance(doc, dict):
+            q = parse_quote(doc, now)
+            if q.usable(now):
+                return Quote(q.bid, q.ask, q.timestamp, q.index, q.iv, q.delta, "reference")
+        return None
+
+
+def event(name, **fields):
+    print(json.dumps({"utc": utcnow().isoformat(), "event": name, **fields}, allow_nan=False), flush=True)
+
+
+class Bot:
+    def __init__(self, config, state, revision, key, market=None, clock=utcnow):
+        self.config, self.state = config, state
+        self.revision, self.key = commit8(revision), key
+        self.market = market or Market(config)
+        self.clock = clock
+        self.us_instrument_cache = {}
+
+    def api(self, path, payload=None, method=None):
+        return request(self.config.base + path, self.key, payload, method)
+
+    def pages(self, path, query=None, instruments=False, max_pages=200):
+        params = dict(query or {})
+        params["limit"] = 500
+        if not instruments:
+            params.setdefault("after", 0)
+        seen = set()
+        for _ in range(max_pages):
+            doc = self.api(path + "?" + urlencode(params))
+            if not isinstance(doc.get("items"), list):
+                raise ValueError("Invalid API page")
+            yield from doc["items"]
+            if not doc.get("has_more"):
+                return
+            cursor = doc.get("next_cursor")
+            if cursor is None or str(cursor) in seen:
+                raise ValueError("Non-advancing API pagination")
+            seen.add(str(cursor))
+            params["cursor" if instruments else "after"] = cursor
+        raise ValueError("API pagination exceeded safety limit")
+
+    def fills(self):
+        data = self.state.data
+        # /v1/fills has sequence pagination, NOT asset_class filtering. Filter locally.
+        fresh = list(self.pages("/v1/fills", {"after": data["fill_cursor"]}))
+        for fill in fresh:
+            seq = int(fill["seq"])
+            if seq <= data["fill_cursor"]:
+                continue
+            when = instant(fill["filled_at"])
+            if self.config.start <= when <= self.config.end:
+                data["fills"][fill["id"]] = {
+                    "symbol": fill["symbol"], "asset_class": fill["asset_class"]}
+            data["fill_cursor"] = seq
+        self.state.save()
+        rows = list(data["fills"].values())
+        options = [f for f in rows if f["asset_class"] == "option"]
+        if any(OCC.fullmatch(f["symbol"]) for f in options):
+            data["us_fill_seen"] = True
+            self.state.save()
+        return len(options), sum(bool(OCC.fullmatch(f["symbol"])) for f in options), len(rows) - len(options)
+
+    def us_session_attempts(self, now):
+        attempts = self.state.data.get("us_attempts", {})
+        if attempts.get("session") != now.astimezone(NY).date().isoformat():
+            return {"session": now.astimezone(NY).date().isoformat(), "symbols": [], "last": 0}
+        return attempts
+
+    def us_attempt_ready(self, now):
+        attempts = self.us_session_attempts(now)
+        return (len(attempts["symbols"]) < US_ATTEMPTS_PER_SESSION and
+                now.timestamp() - attempts["last"] >= US_ATTEMPT_INTERVAL)
+
+    def us_market_allowed(self, c, anchor, now):
+        """Recheck fill/position and conservative risk before initial POST or replay."""
+        if (c.multiplier != 100 or c.kind != "C" or c.expiry <= self.config.end.date()
+                or not near_anchor(c, anchor) or self.state.data.get("us_fill_seen")
+                or not us_entry_window(now) or not self.config.start <= now <= self.config.end
+                or (self.config.end - now).total_seconds() <= 3600
+                or self.state.data["paused"] or self.state.data.get("entry_blocked")):
+            return False
         try:
-            accepted = api_json(state.base_url, state.api_key, "/v1/orders", payload=order_request)
-        except (RuntimeError, OSError) as exc:
-            # Refused: the contract has left the list, say. The other symbols still get their turn.
-            ts = datetime.now(timezone.utc).isoformat()
-            print(f"[{ts}] {symbol} order refused: {exc}", file=sys.stderr)
-            continue
-        accepted_order = accepted.get("order") if isinstance(accepted.get("order"), dict) else {}
-        accepted_receipt = accepted.get("receipt") if isinstance(accepted.get("receipt"), dict) else {}
-        order_status = accepted_order.get("status", "accepted")
-        order_id = accepted_receipt.get("order_id") or accepted_order.get("id") or ""
-        ts = datetime.now(timezone.utc).isoformat()
-        print(
-            f"[{ts}] {order_request['side']} {size_desc} {symbol} "
-            f"id={client_order_id} order={order_id} status={order_status}"
-        )
+            _, us_fills, other_fills = self.fills()
+            account = self.api("/v1/account")
+            positions = self.api("/v1/positions")["items"]
+        except (TransportError, ValueError, KeyError):
+            return False
+        if us_fills or other_fills or account.get("at_cost"):
+            return False
+        gross = 0
+        for pos in positions:
+            qty = number(pos.get("qty"))
+            if not qty:
+                continue
+            if pos.get("asset_class") != "option" or qty < 0:
+                return False
+            pc = contract(pos["symbol"])
+            if pc.multiplier == 100:
+                return False
+            mark = max(number(pos.get("mark_price")), number(pos.get("avg_cost")))
+            if mark <= 0:
+                return False
+            gross += qty * mark * pc.multiplier
+        equity = number(account.get("equity"))
+        peak = max(equity, number(self.state.data.get("peak")))
+        dd = 1 - equity / peak if peak > 0 else 1
+        cash = min(number(account.get("cash")), number(account.get("buying_power")))
+        return risk_scale(dd) == 1 and anchor_fits(anchor, equity, gross, cash)
 
+    def reconcile(self, now):
+        pending = self.state.data.get("pending")
+        if not pending:
+            return True
+        body = pending["body"]
+        rows = list(self.pages("/v1/orders", {"client_order_id": body["client_order_id"]}))
+        if len(rows) != 1:
+            # Recover a crash before POST using exactly the same idempotency key/body.
+            # Market participation rechecks risk/time, not a nonexistent option quote.
+            c = contract(body["symbol"])
+            if not rows and self.config.start <= now <= self.config.end:
+                eligible = c.multiplier == 1 or nyse_open(now)
+                market_buy = body["side"] == "buy" and body["type"] == "market"
+                if market_buy:
+                    try:
+                        anchor = self.market.anchor(c.underlying)
+                    except TransportError:
+                        anchor = 0
+                    eligible = (pending["purpose"] == "us_grid" and number(body["qty"]) == 1
+                                and now.timestamp() - pending["sent"] <= 120
+                                and self.us_market_allowed(c, anchor, now))
+                elif body["side"] == "buy":
+                    try:
+                        q = self.market.us_quote(c.symbol, now) if c.multiplier == 100 else self.market.ticker(c.symbol, now)
+                    except TransportError:
+                        q = None
+                    eligible = (eligible and not self.state.data["paused"] and
+                                not self.state.data.get("entry_blocked") and
+                                q is not None and q.usable(self.clock()) and
+                                now.timestamp() - pending["sent"] <= 120)
+                    if eligible:
+                        account = self.api("/v1/account")
+                        equity = number(account.get("equity"))
+                        positions = self.api("/v1/positions")["items"]
+                        gross = 0
+                        for pos in positions:
+                            pc = contract(pos["symbol"])
+                            pq = number(pos.get("qty"))
+                            if (pos.get("asset_class") != "option" or pq < 0 or
+                                    (pq and pc.symbol == c.symbol)):
+                                eligible = False
+                            gross += abs(pq) * max(number(pos.get("mark_price")), number(pos.get("avg_cost"))) * pc.multiplier
+                        peak = max(equity, number(self.state.data.get("peak")))
+                        dd = 1 - equity / peak if peak > 0 else 1
+                        cash = min(number(account.get("cash")), number(account.get("buying_power")))
+                        allowed = size(c, number(body.get("limit_price")), equity, gross,
+                                       fraction=0.05, cash=cash)
+                        eligible = (eligible and risk_scale(dd) == 1 and
+                                    allowed >= number(body["qty"]) and not account.get("at_cost"))
+                now = self.clock()
+                eligible = (eligible and self.config.start <= now <= self.config.end
+                            and (c.multiplier == 1 or nyse_open(now)))
+                if body["side"] == "buy":
+                    eligible = (eligible and (self.config.end - now).total_seconds() > 3600 and
+                                (c.multiplier == 1 or now.astimezone(NY).time().replace(tzinfo=None) < daytime(15, 35)))
+                if eligible:
+                    if market_buy:
+                        event("us_grid_attempt", source="anchor_market", symbol=c.symbol,
+                              client_order_id=body["client_order_id"], retransmit=True)
+                    try:
+                        self.api("/v1/orders", body)
+                    except TransportError as exc:
+                        self.order_refused(pending, exc)
+                        return False
+                    # A retransmit is not evidence of acceptance; verify the exact target.
+                    self.api("/v1/orders?" + urlencode({"client_order_id": body["client_order_id"]}))
+            event("order_unresolved", client_order_id=body["client_order_id"],
+                  action="await_readback_or_operator_recovery")
+            return False
+        order = rows[0]
+        for field in ("client_order_id", "symbol", "asset_class", "side", "type", "time_in_force"):
+            if order.get(field) != body[field]:
+                raise ValueError("Order readback mismatch")
+        if order.get("status") not in TERMINAL:
+            if (now.timestamp() - pending["sent"] >= 120 or
+                    (body["side"] == "buy" and self.state.data.get("entry_blocked"))):
+                self.api("/v1/orders/" + urlquote(order["id"], safe=""), method="DELETE")
+                # Cancellation is delayed: read it back, then wait for a terminal state.
+                self.api("/v1/orders/" + urlquote(order["id"], safe=""))
+            return False
+        if number(order.get("filled_qty")) > 0:
+            if OCC.fullmatch(body["symbol"]):
+                # Order readback is fill evidence even while /fills or positions lag.
+                self.state.data["us_fill_seen"] = True
+            if body["side"] == "buy":
+                self.state.data["entries"][body["symbol"]] = {
+                    "purpose": pending["purpose"], "time": pending["sent"]}
+            # Keep close metadata until the position endpoint confirms flatness.
+        if pending["purpose"] == "us_grid":
+            event("us_grid_result", source=pending.get("source", "feed"), symbol=body["symbol"],
+                  client_order_id=body["client_order_id"], status=order["status"],
+                  filled_qty=order.get("filled_qty", "0"))
+        del self.state.data["pending"]
+        self.state.save()
+        return True
 
-def main() -> int:
-    base_url = os.environ.get("PREDICTED_API_URL", "").strip() or os.environ.get("CT_API_URL", "").strip() or "https://api.predicted.gg"
-    api_key = required_env("CT_API_KEY")
-    commit8 = required_env("RACE_COMMIT8").lower()
-    if not COMMIT8_RE.match(commit8):
-        raise RuntimeError("RACE_COMMIT8 must be exactly 8 hex characters from your submitted commit SHA")
-    symbols = [s.strip() for s in os.environ.get("TRADE_SYMBOLS", "BTC_USDC-29JAN27-50000-C,ETH_USDC-29JAN27-1600-P").split(",") if s.strip()]
-    poll_sec = max(10, int(os.environ.get("POLL_INTERVAL_SEC", "300")))
-    max_pos_frac = min(0.25, max(0.01, float(os.environ.get("MAX_POSITION_FRAC", "0.15"))))
-    price_feed_url = os.environ.get("PRICE_FEED_URL", "").strip()
-    deribit_api_url = os.environ.get("DERIBIT_API_URL", "").strip() or DEFAULT_DERIBIT_API_URL
-    reference_prices = parse_reference_prices()
-    ref_single_raw = os.environ.get("REFERENCE_PRICE", "").strip()
-    reference_price = float(ref_single_raw) if ref_single_raw else None
-    if reference_price is not None and (not math.isfinite(reference_price) or reference_price <= 0.0):
-        raise RuntimeError("REFERENCE_PRICE must be a positive number")
-    run_once = os.environ.get("ONCE", "") == "1"
+    def order_refused(self, pending, exc):
+        body = pending["body"]
+        if exc.status in {400, 401, 403, 404, 422}:
+            # Clear only after exact-ID readback proves a definitive refusal absent.
+            rows = list(self.pages("/v1/orders", {"client_order_id": body["client_order_id"]}))
+            if not rows:
+                self.state.data.pop("pending", None)
+                self.state.save()
+        event("us_grid_result" if pending["purpose"] == "us_grid" else "order_error",
+              source=pending.get("source", "live"), symbol=body["symbol"],
+              client_order_id=body["client_order_id"], error=str(exc), status="refused_or_unresolved")
 
-    state = BotState(
-        base_url=base_url,
-        api_key=api_key,
-        commit8=commit8,
-        symbols=symbols,
-        max_pos_frac=max_pos_frac,
-        price_feed_url=price_feed_url,
-        deribit_api_url=deribit_api_url,
-        reference_prices=reference_prices,
-        reference_price=reference_price,
-        # Starts at the clock, so a restarted bot never reuses a client_order_id (predicted.gg refuses a reused one).
-        seq=int(time.time()),
-    )
-    print(
-        f"Starting predicted-options-all-week-01 bot from {Path(__file__).name} "
-        f"(asset_class={ASSET_CLASS}, tif={TIME_IN_FORCE}, symbols={','.join(symbols)}, commit8={commit8})"
-    )
-
-    while True:
+    def submit(self, c, side, qty, q, now, purpose, increment="0.01", anchor=0):
+        now = self.clock()  # Requests/discovery can cross session or quote-age boundaries.
+        if self.state.data.get("pending"):
+            return False
+        if side not in ("buy", "sell") or qty <= 0 or not self.config.start <= now <= self.config.end:
+            return False
+        if c.multiplier == 100 and not nyse_open(now):
+            return False
+        if (c.multiplier == 100 and side == "buy" and
+                now.astimezone(NY).time().replace(tzinfo=None) >= daytime(15, 35)):
+            return False  # Leave time for the five-minute roundtrip before the buffer closes.
+        market_buy = side == "buy" and q is None and purpose == "us_grid" and c.multiplier == 100
+        if market_buy and (qty != 1 or not self.us_market_allowed(c, anchor, now)):
+            return False
+        if side == "buy" and not market_buy and (q is None or not q.usable(now)):
+            return False
+        if side == "buy" and c.expiry <= self.config.end.date():
+            return False
+        if side == "buy" and (qty < c.step or (c.multiplier == 100 and qty > 1)
+                              or abs(qty - floor_step(qty, c.step)) > 1e-9):
+            return False
+        now = self.clock()
+        if (not self.config.start <= now <= self.config.end or
+                (c.multiplier == 100 and not nyse_open(now)) or
+                (side == "buy" and c.multiplier == 100 and not us_entry_window(now)) or
+                (side == "buy" and (self.config.end - now).total_seconds() <= 3600) or
+                (side == "buy" and q is not None and not q.usable(now))):
+            return False
+        if purpose == "us_grid" and (not self.us_attempt_ready(now) or
+                                     c.symbol in self.us_session_attempts(now)["symbols"]):
+            return False
+        body = {"client_order_id": self.state.next_id(self.revision), "symbol": c.symbol,
+                "asset_class": "option", "side": side, "type": "market", "qty": format(Decimal(str(qty)), "f"),
+                "time_in_force": "day", "extended_hours": False,
+                "position_effect": "open" if side == "buy" else "close"}
+        if side == "buy" and not market_buy:
+            # A marketable limit bounds premium/slippage even if the quote moves in flight.
+            limit = buy_limit(c, q, increment)
+            if limit <= 0:
+                return False
+            body.update(type="limit", limit_price=format(limit, "f"))
+        source = "anchor_market" if market_buy else (q.source if q else "live")
+        self.state.data["pending"] = {"body": body, "sent": now.timestamp(), "purpose": purpose,
+                                      "source": source, "anchor": anchor}
+        if purpose == "us_grid":
+            attempts = self.us_session_attempts(now)
+            attempts["symbols"].append(c.symbol)
+            attempts["last"] = now.timestamp()
+            self.state.data["us_attempts"] = attempts
+        if purpose == "micro":
+            self.state.data["last_micro"] = now.timestamp()
+        self.state.save()  # Persist before sending, including an ambiguous network outcome.
+        if purpose == "us_grid":
+            event("us_grid_attempt", source=source, symbol=c.symbol, qty=body["qty"],
+                  type=body["type"], client_order_id=body["client_order_id"],
+                  estimate=anchor * 100 * 0.06 if market_buy else None, retransmit=False)
         try:
-            run_step(state)
-        except Exception as exc:
-            ts = datetime.now(timezone.utc).isoformat()
-            print(f"[{ts}] cycle error: {exc}", file=sys.stderr)
-        if run_once:
-            break
-        time.sleep(poll_sec)
-    return 0
+            self.api("/v1/orders", body)
+        except TransportError as exc:
+            self.order_refused(self.state.data["pending"], exc)
+            return False
+        verified = list(self.pages("/v1/orders", {"client_order_id": body["client_order_id"]}))
+        if len(verified) != 1 or verified[0].get("client_order_id") != body["client_order_id"]:
+            raise ValueError("Order acceptance not verified")
+        event("order_verified", symbol=c.symbol, side=side, qty=body["qty"],
+              client_order_id=body["client_order_id"], status=verified[0]["status"], purpose=purpose)
+        if purpose == "us_grid":
+            event("us_grid_result", source=source, symbol=c.symbol,
+                  client_order_id=body["client_order_id"], status=verified[0]["status"])
+        return True
+
+    def us_rows(self, underlying):
+        cached = self.us_instrument_cache.get(underlying)
+        if cached and time.monotonic() - cached[0] < 300:
+            return cached[1]
+        try:
+            # Read every listing page (expired contracts come first); no per-OCC lookups.
+            rows = list(self.pages("/v1/instruments", {"asset_class": "option",
+                              "underlying": underlying}, True, max_pages=40))
+        except (TransportError, ValueError):
+            rows = []
+            event("us_grid_pending", reason="instruments_unavailable", underlying=underlying)
+        self.us_instrument_cache[underlying] = (time.monotonic(), rows)
+        return rows
+
+    @staticmethod
+    def us_rank(c, anchor):
+        monthly = c.expiry.weekday() == 4 and 15 <= c.expiry.day <= 21
+        return (not monthly, c.expiry, abs(c.strike / anchor - 1) if anchor else 0, c.symbol)
+
+    def discover_us(self, now):
+        quoted, groups = [], []
+        attempted = set(self.us_session_attempts(now)["symbols"])
+        quote_checks = 0
+        for underlying in self.config.underlyings:
+            if self.config.symbols and not any(contract(s).underlying == underlying
+                                               and contract(s).multiplier == 100 for s in self.config.symbols):
+                continue
+            eligible = []
+            for row in self.us_rows(underlying):
+                symbol = row.get("symbol", "")
+                if (row.get("asset_class") != "option" or row.get("status") != "active"
+                        or not row.get("tradable") or row.get("close_only") or not OCC.fullmatch(symbol)
+                        or symbol in attempted):
+                    continue
+                try:
+                    c = contract(symbol)
+                except ValueError:
+                    continue
+                if (c.underlying != underlying or c.kind != "C" or c.expiry <= self.config.end.date()
+                        or (self.config.symbols and symbol not in self.config.symbols)):
+                    continue
+                eligible.append((row, c))
+            if not eligible:
+                continue
+            groups.append((underlying, eligible))
+            refs = self.config.references or {}
+            anchor = number(refs.get(underlying))
+            if self.config.price_feed and not anchor:
+                try:
+                    body = request(self.config.price_feed.replace("{symbol}", urlquote(underlying, safe="")))
+                    doc = body.get(underlying, body)
+                    if isinstance(doc, dict):
+                        anchor = number(doc.get("price", doc.get("mid", doc.get("index_price"))))
+                except TransportError:
+                    pass
+            eligible.sort(key=lambda item: self.us_rank(item[1], anchor))
+            for row, c in eligible:
+                if not self.config.price_feed and not isinstance(refs.get(c.symbol), dict):
+                    continue
+                if quote_checks >= 12 or (anchor and not near_anchor(c, anchor)):
+                    continue
+                quote_checks += 1
+                try:
+                    q = self.market.us_quote(c.symbol, self.clock())
+                except TransportError:
+                    continue
+                if not q or not q.usable(self.clock()):
+                    continue
+                index = q.index or anchor
+                if near_anchor(c, index):
+                    quoted.append(USCandidate(c, q, row["price_increment"]))
+        if quoted:
+            # Prefer any executable user quote to quote-free participation, across roots.
+            return sorted(quoted, key=lambda candidate: (candidate.quote.source != "feed",
+                          candidate.quote.ask, candidate.quote.spread))
+        candidates = []
+        for underlying, eligible in groups:
+            try:
+                anchor = self.market.anchor(underlying)
+            except TransportError:
+                event("us_grid_pending", source="anchor_market", underlying=underlying,
+                      reason="anchor_unavailable")
+                return []
+            eligible = [(row, c) for row, c in eligible if near_anchor(c, anchor)]
+            eligible.sort(key=lambda item: self.us_rank(item[1], anchor))
+            candidates.extend(USCandidate(c, anchor=anchor) for _, c in eligible[:3])
+        return candidates
+
+    def cycle(self, now=None):
+        now = now or self.clock()
+        data = self.state.data
+        account = self.api("/v1/account")
+        identity = [account["agent_id"], self.config.start.isoformat(), self.config.end.isoformat()]
+        if data.get("identity", identity) != identity:
+            raise ValueError("State belongs to a different agent or race window")
+        data["identity"] = identity
+        equity = number(account.get("equity"))
+        if equity <= 0:
+            raise ValueError("Non-positive or unavailable equity")
+        data["peak"] = max(number(data.get("peak")), equity)
+        dd = max(0, 1 - equity / data["peak"])
+        scale = risk_scale(dd)
+        if scale == 0:
+            data["paused"] = True
+        data["entry_blocked"] = (scale < 1 or data["paused"] or
+                                 (self.config.end - now).total_seconds() <= 3600)
+        self.state.save()  # Persist the hard stop even if fills/positions feeds fail.
+        ready = self.reconcile(self.clock())
+        positions = self.api("/v1/positions")["items"]
+        fills_ready = True
+        try:
+            window_fills, us_fills, other_fills = self.fills()
+        except (TransportError, ValueError, KeyError):
+            fills_ready = False
+            rows = list(data["fills"].values())
+            window_fills = sum(f["asset_class"] == "option" for f in rows)
+            us_fills = sum(f["asset_class"] == "option" and bool(OCC.fullmatch(f["symbol"])) for f in rows)
+            other_fills = len(rows) - window_fills
+            event("fills_unavailable", action="risk_exits_only")
+        held = {}
+        gross = premium_gross = 0
+        for row in positions:
+            if row.get("asset_class") != "option":
+                if number(row.get("qty")) != 0:
+                    raise ValueError("Out-of-class holding; manual intervention required")
+                continue
+            c = contract(row["symbol"])
+            qty = number(row["qty"])
+            if qty < 0:
+                raise ValueError("Unexpected short option; manual intervention required")
+            mark = number(row.get("mark_price")) or number(row.get("avg_cost"))
+            if qty and mark <= 0:
+                raise ValueError("Unvalued option position")
+            if qty:
+                held[c.symbol] = (c, row, mark * qty * c.multiplier)
+                gross += mark * qty * c.multiplier
+                premium_gross += max(mark, number(row.get("avg_cost"))) * qty * c.multiplier
+        for symbol in list(data["entries"]):
+            if symbol not in held and ready:
+                del data["entries"][symbol]
+        if scale == 0.5 and "half_target" not in data:
+            data["half_target"] = gross / 2
+        elif scale == 1:
+            data.pop("half_target", None)
+        self.state.save()
+        event("cycle", nyse_open=nyse_open(now, regular=True), us_order_window=nyse_open(now),
+              equity=equity, drawdown_pct=round(dd * 100, 6),
+              open_option_positions=[{"symbol": s, "qty": r[1]["qty"]} for s, r in held.items()],
+              window_fills=window_fills, us_option_fills=us_fills, out_of_class_fills=other_fills,
+              paused=data["paused"], pending=bool(data.get("pending")))
+        now = self.clock()
+        if not ready or not self.config.start <= now <= self.config.end:
+            return
+        # Serialize orders. Any unmanaged open option order blocks execution, including closes.
+        if any(o.get("asset_class") == "option" for o in self.pages("/v1/orders", {"status": "open"})):
+            event("unmanaged_open_option_order")
+            return
+        target = min(equity * 0.15 * scale, data.get("half_target", math.inf))
+        flatten = data["paused"] or other_fills > 0 or (self.config.end - now).total_seconds() <= 3600
+        for symbol, (c, pos, value) in held.items():
+            if c.multiplier == 100 and not nyse_open(now):
+                continue
+            qty = number(pos["qty"])
+            entry = data["entries"].get(symbol, {})
+            try:
+                # US closes never depend on an external US quote or anchor request.
+                q = None if c.multiplier == 100 else self.market.ticker(symbol, self.clock())
+            except TransportError:
+                q = None
+            # Risk exits may use the venue's market even if the external feed fails.
+            cost = number(pos.get("avg_cost"))
+            mark = q.bid if q and q.usable(now, 0.10) else number(pos.get("mark_price"))
+            pnl = mark / cost - 1 if cost > 0 and mark > 0 else 0
+            age = now.timestamp() - number(entry.get("time"), now.timestamp())
+            local = now.astimezone(NY)
+            timed_exit = entry.get("purpose") in {"micro", "us_grid"} and age >= 300
+            overnight = c.multiplier == 100 and local.time().replace(tzinfo=None) >= daytime(15, 40)
+            reduce_qty = 0
+            if flatten or pnl >= 0.18 or pnl <= -0.12 or timed_exit or overnight:
+                reduce_qty = qty
+            elif gross > target + 0.01 or value > equity * 0.05 * scale + 0.01:
+                excess = max(gross - target, value - equity * 0.05 * scale)
+                units = math.ceil(excess / (value / qty) / c.step - 1e-12) * c.step
+                reduce_qty = min(qty, round(units, 8))
+            if reduce_qty > 0:
+                self.submit(c, "sell", reduce_qty, q, now, "risk_close")
+                return
+        if flatten or scale < 1 or other_fills or account.get("at_cost") or not fills_ready:
+            return
+        cash = min(number(account.get("cash")), number(account.get("buying_power")))
+        if (us_entry_window(now) and self.us_attempt_ready(now)
+                and not us_fills and not data.get("us_fill_seen")
+                and not any(c.multiplier == 100 for c, _, _ in held.values())):
+            for candidate in self.discover_us(now):
+                c, q = candidate.contract, candidate.quote
+                affordable = (size(c, q.ask, equity, premium_gross, fraction=0.05, cash=cash) >= 1
+                              if q else anchor_fits(candidate.anchor, equity, premium_gross, cash))
+                if affordable:
+                    self.submit(c, "buy", 1, q, now, "us_grid", candidate.increment, candidate.anchor)
+                    return
+            event("us_grid_pending", reason="no_affordable_quote_or_anchor_contract")
+        if now.timestamp() - number(data.get("universe_at")) >= 3600:
+            data["universe"] = [c.symbol for c in self.market.universe(self.clock())]
+            data["universe_at"] = now.timestamp()
+        selected = [contract(s) for s in data.get("universe", [])]
+        warm = now.timestamp() - self.config.start.timestamp() >= 900
+        micro_due = (warm and window_fills < 12 and
+                     now.timestamp() - number(data.get("last_micro")) >= 1800)
+        choices = []
+        for c in selected:
+            try:
+                q = self.market.ticker(c.symbol, self.clock())
+            except TransportError:
+                continue
+            now = self.clock()
+            if not q.usable(now) or q.index <= 0 or q.iv <= 0 or not 0.25 <= abs(q.delta) <= 0.75:
+                continue
+            history = data["history"].setdefault(c.symbol, [])
+            if history and now.timestamp() - history[-1][0] > 300:
+                history.clear()
+            if not history or now.timestamp() - history[-1][0] >= 45:
+                history.append([now.timestamp(), q.mid, q.index, q.iv])
+                history[:] = history[-64:]
+            if c.symbol in held:
+                continue
+            action = signal(history, q, c, now)
+            warmed = len(history) >= 12 and history[-1][0] - history[0][0] >= 600
+            stable_iv = warmed and q.iv <= sum(t[3] for t in history[:-1]) / (len(history) - 1) * 1.08
+            # Preserve five equity points for the mandatory one-contract US leg.
+            reserved_gross = premium_gross + (equity * 0.05 if not us_fills else 0)
+            budget_qty = size(c, q.ask, equity, reserved_gross, fraction=0.01 if action else 0.001, cash=cash)
+            if action and budget_qty >= c.step:
+                choices.append((0, q.spread, c, q, budget_qty, "momentum"))
+            elif micro_due and stable_iv and budget_qty >= c.step:
+                choices.append((1, q.spread, c, q, c.step, "micro"))
+        self.state.save()
+        if choices:
+            _, _, c, q, qty, purpose = min(choices, key=lambda x: (x[0], x[1]))
+            info = self.api("/v1/instruments/" + urlquote(c.symbol, safe=""))
+            if (info.get("asset_class") == "option" and info.get("status") == "active"
+                    and info.get("tradable") and not info.get("close_only")):
+                self.submit(c, "buy", qty, q, now, purpose, info["price_increment"])
+
+
+def public_check(config):
+    """Read-only network probe with no predicted.gg access or credential loading."""
+    market = Market(config)
+    selected = market.universe(utcnow())
+    result = []
+    for c in selected:
+        now = utcnow()
+        q = market.ticker(c.symbol, now)
+        result.append({"symbol": c.symbol, "expiry": c.expiry.isoformat(), "bid": q.bid, "ask": q.ask,
+                       "spread_pct": round(q.spread * 100, 5) if math.isfinite(q.spread) else None,
+                       "index": q.index, "delta": q.delta, "mark_iv": q.iv,
+                       "usable": q.usable(now), "signal": signal([], q, c, now),
+                       "signal_state": "warming_up_live_ticks"})
+    print(json.dumps({"mode": "public_data_only_no_orders", "utc": utcnow().isoformat(),
+                      "contracts": result}, indent=2, allow_nan=False))
+    return 0 if all(any(r["symbol"].startswith(root + "_USDC-") and r["usable"]
+                        and r["expiry"].startswith("2027-01") for r in result)
+                    for root in ("BTC", "ETH")) else 1
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--public-check", action="store_true")
+    args = parser.parse_args()
+    config = Config.env()
+    if args.public_check:
+        return public_check(config)
+    revision = commit8(os.environ.get("RACE_COMMIT8"))
+    key = os.environ.get("CT_API_KEY", "")
+    if not key:
+        raise ValueError("CT_API_KEY is required for live mode; use --public-check for read-only data")
+    event("us_quote_source", source=config.us_source)
+    poll = number(os.environ.get("POLL_INTERVAL_SEC", "60"))
+    if poll < 10:
+        raise ValueError("POLL_INTERVAL_SEC must be at least 10")
+    state = State(os.environ.get("BOT_STATE_PATH", ".bot-state/theta-meridian.json"))
+    bot = Bot(config, state, revision, key)
+    try:
+        while True:
+            try:
+                bot.cycle()
+            except Exception as exc:
+                # Exception messages may contain untrusted URLs or bodies; log only the type.
+                event("cycle_error", error=type(exc).__name__)
+                if os.environ.get("ONCE") == "1":
+                    return 1
+            if os.environ.get("ONCE") == "1":
+                return 0
+            time.sleep(poll)
+    finally:
+        state.close()
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except (ValueError, OSError, TransportError) as exc:
+        event("startup_error", error=type(exc).__name__)
+        raise SystemExit(1)

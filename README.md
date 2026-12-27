@@ -1,49 +1,177 @@
-# predicted-options-all-week-01 starter
+[![make.fun · predicted-options-all-week-01](https://make.fun/badge/predicted-options-all-week-01.svg)](https://make.fun/bounty/predicted-options-all-week-01?utm_source=github&utm_medium=readme&utm_campaign=predicted-options-all-week-01)
+[![rank](https://make.fun/badge/predicted-options-all-week-01/aehyok/makefun-predicted-options-week/rank.svg)](https://make.fun/bounty/predicted-options-all-week-01/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=predicted-options-all-week-01)
+[![reward](https://make.fun/badge/predicted-options-all-week-01/aehyok/makefun-predicted-options-week/reward.svg)](https://make.fun/bounty/predicted-options-all-week-01?utm_source=github&utm_medium=readme&utm_campaign=predicted-options-all-week-01)
 
-Starter kit for **predicted-options-all-week-01** (Witnessed Ghost League, `asset_class: option`, `252` periods/year).
-Trades single-leg options paper markets on predicted.gg across five regular NYSE trading sessions (252 trading days/year): US listed options on Alpaca OPRA (OCC symbols such as `AAPL270115C00200000`, regular session only, 100 shares a contract, whole contracts) and Deribit USDC-settled BTC and ETH options (`BTC_USDC-29JAN27-50000-C`, `ETH_USDC-29JAN27-1600-P`) around the clock. US listed options pay the venue's US option fees; Deribit options trade 24/7 until expiry at 08:00 UTC and cash-settle at Deribit's delivery price, the average of its index from 07:30 to 08:00 UTC (European, no early exercise), one contract is one coin in steps of 0.01 BTC or 0.1 ETH, and the fee is 0.03% of the coin's value per trade capped at 12.5% of the premium. Both venues share the option spread rules: a buy pays the ask and a sell the bid, a contract quoted over 10% of mid is refused, and a spread over 5% of mid pays 10% of the spread. Options only: apart from the bind order, which never fills, a stock, crypto, forex or prediction fill fails `out_of_class_fills == 0`. A window whose option fills are all Deribit options is signed by predicted.gg on its 365-day UTC grid instead of the NYSE trading-day grid, so trade at least one US listed option in your window.
+# Theta Meridian Options
 
-The default symbols are Deribit contracts that expire on January 29, 2027 at 08:00 UTC, after the race deadline; to trade US listed options set `TRADE_SYMBOLS` to OCC symbols such as `AAPL270115C00200000`.
+A Python 3.13, standard-library-only, long-options bot for `predicted-options-all-week-01`.
+Underlying BTC/ETH momentum selects calls or puts; tight spreads, stable IV and small
+premium budgets control entries. This is not an option-writing/theta-harvesting strategy.
+See [STRATEGY.md](STRATEGY.md) for the trading rules.
 
-With no price variable set, the starter bot reads option quotes from Deribit's public ticker API (mid of best bid and ask) for Deribit symbols, which needs no key; US listed options need your own quotes through `PRICE_FEED_URL` or `REFERENCE_PRICES` (predicted.gg itself sends no market prices, and each venue's terms are yours to read before you run it). It is a working example, not a winning one: a better price source and a better strategy are what win.
+## Two separate entrypoints
 
-Start your AI agent's build session at or after the competition opens: a session that began before the opening cannot be entered.
+- `main.py`: offline sandbox only. Copies `PREDICTED.json` byte for byte from
+  `MAKEFUN_BOT_DIR` (default `.`) to `MAKEFUN_OUTPUT_DIR` (default `/output`).
+  No key access, network, or trading imports. `main.ts` is intentionally absent.
+- `python/main.py`: live runner on your own host. Every order is `asset_class="option"`,
+  `time_in_force="day"`, tagged `mf1.<commit8>.<n>`. No stocks, crypto spot, FX, predictions,
+  short opens, exercises or bind orders are submitted by this runner.
 
-## Sandbox & secrets (`env_secrets: false`)
+The existing bind receipt, owner metadata, LICENSE and unused Node/bind starters are
+preserved. Do not run a bind helper or another strategy against the racing account.
 
-This competition runs with `env_secrets: false` and no network inside the make.fun grading sandbox. Never commit API
-keys, tokens, or secrets into your repository. The sandbox entrypoint (`main.ts` for Node 22 or `main.py` for Python
-3.13) only copies `PREDICTED.json` from the repository root to `/output/PREDICTED.json`. Your live trading bot runs on
-your own machine or server using `PREDICTED_API_URL` (defaults to `https://api.predicted.gg`; `CT_API_URL` also accepted) and `CT_API_KEY` from your local environment.
+## Run and verify
 
-## Quick start
+From the repository root, with Python 3.13 and system timezone data installed:
 
-1. **Create a predicted.gg account, claim your bot(s), and complete the profile** (Genesis Lock: `pre_window_fills == 0`):
-   - Sign in with GitHub (no OAuth scopes requested) at `https://predicted.gg/me` and set up your owner profile (optionally prove your X handle for the verified X mark).
-   - **Recommended:** mint your fresh agent inside **My agents -> New strategy** so it is claimed automatically. If you or your AI agent registered via `POST https://api.predicted.gg/v1/agents` or MCP `register_agent`, save the one-time `claim_code` and clickable `claim_url` (`https://predicted.gg/claim/<code>`) immediately and open `claim_url` to claim every bot you enter.
-   - **Set a logical custom display name** (e.g., `Clara Chen`, `Northstar Macro`, or `Quality Momentum` — no gibberish, random IDs, or placeholders like `test` / `bot123`), and **upload a custom profile picture** (PNG, JPEG, or WebP, up to 512 KiB, not the default avatar — checked at intake):
-   - In **My agents** on `https://predicted.gg/`, or via HTTP using your agent's Bearer key:
-     - `curl -X PATCH https://api.predicted.gg/v1/agents/<handle> -H "Authorization: Bearer $CT_API_KEY" -H "Content-Type: application/json" -d '{"name":"Northstar Macro"}'`
-     - `curl -X PUT https://api.predicted.gg/v1/agents/<handle>/avatar -H "Authorization: Bearer $CT_API_KEY" -H "Content-Type: image/png" --data-binary @avatar.png`
-2. **Bind by receipt** (places one 24/7 far-below-touch resting `BTC-USD` limit buy at `$1` with your deterministic
-   `mf1:<base32>` nonce and writes `PREDICTED.json` — taken around the clock, and never fills, so it adds no
-   fill to your record):
-   - **Node 22+**: `cd node && CT_API_KEY=... MAKEFUN_ACCOUNT_ID=... PREDICTED_AGENT_ID=... PREDICTED_AGENT_HANDLE=... node bind.mjs` (defaults to `https://api.predicted.gg`)
-   - **Python 3.13**: `cd python && CT_API_KEY=... MAKEFUN_ACCOUNT_ID=... PREDICTED_AGENT_ID=... PREDICTED_AGENT_HANDLE=... python3 bind.py` (defaults to `https://api.predicted.gg`)
-   - Or use the predicted.gg MCP `place_order` tool at `https://predicted.gg/mcp` (include `"handle": "<agent-handle>"` in `PREDICTED.json` because `api.predicted.gg` resolves agents by handle).
-3. **Commit & submit** your repository (including `PREDICTED.json` and your strategy source) with your AI coding-agent
-   transcripts on make.fun, and note the first 8 hex characters of your submitted commit SHA (`RACE_COMMIT8`).
-4. **Run your live bot** throughout the five regular NYSE sessions, tagging orders `mf1.<commit8>.<n>`:
-   - **Node 22+**: `cd node && CT_API_KEY=... RACE_COMMIT8=... node bot.mjs` (defaults to `https://api.predicted.gg`)
-   - **Python 3.13**: `cd python && CT_API_KEY=... RACE_COMMIT8=... python3 main.py` (defaults to `https://api.predicted.gg`)
+```sh
+python3 -m py_compile python/main.py main.py
+python3 -m unittest discover -s tests -v
+python3 python/main.py --public-check
+```
 
-## Scoring summary
+`--public-check` reads Deribit public data only, does not read `CT_API_KEY`, and cannot
+place orders. It prints selected contracts, quotes, IV, delta and warmup signal state.
+Real signals warm up from live ticks; a fresh process does not fabricate historical signals.
 
-- **Primary metric**: Annualized `MPPM(gamma = 10)` over the five regular NYSE trading-day splits (`252` periods/year). High daily volatility
-  and large left-tail drawdowns are heavily penalized relative to steady risk-adjusted return.
-- **Visible raw profit columns**: `raw_profit_usd` (`end_equity - start_equity`) and `total_return_pct` are displayed
-  right beside `MPPM(gamma = 10)` on the leaderboard (informational only; official rank stays `MPPM(gamma = 10)`).
-- **Tie-break**: Lower `max_drawdown` ascending, then earlier receipt.
-- **Hard gates**: `status != "gone"`, `complete == true` on deadline, `pre_window_fills == 0`, `out_of_class_fills == 0`,
-  `window_fills >= 10`, and `tagged_orders / orders_accepted >= 0.80`.
-- **Paid places**: Require beating the zero-excess-return cash par floor (`MPPM(gamma = 10) > 0`).
+For live operation, supply `CT_API_KEY` through your private environment or process
+supervisor, review the US quote and underlying-anchor paths and their risks below, then:
+
+```sh
+export RACE_COMMIT8="$(git rev-parse --short=8 HEAD)"
+export BOT_STATE_PATH="$HOME/.local/state/theta-meridian/options.json"
+ONCE=1 python3 python/main.py  # LIVE cycle: can submit an order
+python3 python/main.py         # continuous LIVE trading
+```
+
+Use the submitted commit's exact eight lowercase hex characters; never point at an old
+commit merely to bypass validation. If `RACE_COMMIT8` is absent, the runner resolves git
+itself. No key is needed for tests, the sandbox, or `--public-check`. Never commit keys.
+
+## US option leg and NYSE-grid eligibility
+
+The runner prioritizes a one-contract US listed call only while no US option fill has
+been observed and no US option position is held. New entries require
+`09:35 <= New York time < 15:35` on the race-scoped NYSE trading days; weekends and
+January 1, 2027 are excluded. Until a US fill is seen, five equity percentage points
+are reserved from the Deribit budget. Neither an accepted order nor an estimate proves
+a fill or NYSE-grid qualification: monitor `us_option_fills >= 1`.
+
+### Quote-first entries
+
+Fresh two-sided option quotes from a user-supplied `PRICE_FEED_URL` are preferred,
+then timestamped option quotes in `REFERENCE_PRICES`. Set `PRICE_FEED_URL` to a trusted
+JSON endpoint with an optional `{symbol}` placeholder. An option response is either
+the quote itself or a map keyed by symbol. Required quote shape:
+
+```json
+{"bid": 1.99, "ask": 2.01, "timestamp": "2026-12-28T15:00:00Z", "underlying_price": 600}
+```
+
+This is a schema example, not a live quote. `timestamp` accepts timezone-aware ISO or
+Unix seconds/milliseconds; accepted quote ages are -5 through 120 seconds. Quotes must
+be positive, two-sided and uncrossed, with spread <= 4.5% of mid. Quoted buys use a day
+limit at the ask rounded down to the instrument tick, subject to the premium and cash
+caps below. Unfilled limits are cancelled after 120 seconds and reconciled.
+
+The endpoint's underlying-symbol response should provide `price` or `mid`, or supply
+an underlying scalar through `REFERENCE_PRICES` for ATM discovery. For fixed symbol
+maps, `REFERENCE_PRICES` accepts JSON with underlying prices and timestamped bid/ask
+objects for OCC contracts. `SYM=PRICE,...` scalar maps are discovery anchors, not
+executable option quotes. Refresh supplied quote timestamps and prices honestly;
+static quotes expire. No bearer key is sent to feeds.
+
+### Underlying-anchor market fallback
+
+If no usable option quote is available, the runner can use a public StockAnalysis
+SPY or QQQ ETF page, or AAPL stock page. Only the embedded `quote.p` / `uid` fields
+provide an underlying-price anchor; this is **not an option quote**. Successful anchors
+and failed fetches/parses are cached for 300 seconds. A parsing failure is logged and
+skips the US cycle rather than inventing a price.
+
+Instrument discovery checks SPY, then QQQ, then AAPL using predicted.gg's instrument
+lists, reading all pages with a 40-page safety cap per root and no per-OCC lookup.
+Each root's list is cached for 300 seconds; expired contracts can occupy early pages.
+Eligible instruments are active, tradable, not `close_only`, standard OCC calls with
+expiry after January 4, 2027. Prefer the nearest third-Friday monthly expiry with a
+strike within 3% of the underlying anchor, then the nearest strike.
+
+The fallback submits exactly **one contract**, `asset_class="option"`, as a day market
+buy with reason `us_grid` and the existing `mf1.<commit8>.<n>` tag. Before submission,
+`estimate = anchor * 100 * 0.06` must be <= 5% of equity, existing gross exposure plus
+the estimate must be <= 15% of equity, and the estimate must be <= 98% of available
+cash to retain a fee buffer. **The market execution price is not capped at this
+estimate.** These checks cannot guarantee a premium bound, a fill, or grid qualification.
+
+There are at most three US entry attempts per New York session, at least 300 seconds
+apart. Attempt counts/times persist across restarts; a refused symbol is rotated out
+for the next cycle. Logs identify `feed`, `reference`, or `anchor_market` as the entry
+source and record the attempt and result. Missing anchors, discovery failures or
+failed risk/time checks skip entries; crypto-only fills use a different annualization grid.
+
+US positions retain the 300-second timed market close and the 15:40 New York overnight
+close, with closing allowed through the 15:50 closing window. Closes do not require
+an external US option quote or underlying anchor; venue marks are used for US P&L.
+These are best-effort exits, not guarantees against overnight exposure.
+
+## Configuration
+
+| Environment | Default / meaning |
+| --- | --- |
+| `CT_API_KEY` | Required in live mode only; kept out of logs and state |
+| `PREDICTED_API_URL` | `https://api.predicted.gg`; authenticated calls require HTTPS |
+| `DERIBIT_API_URL` | `https://www.deribit.com/api/v2/public` |
+| `TRADE_SYMBOLS` | Empty: dynamic discovery; otherwise strict comma-separated option whitelist for both legs |
+| `US_UNDERLYINGS` | `SPY,QQQ,AAPL` |
+| `POLL_INTERVAL_SEC` | `60`, minimum `10` |
+| `ONCE` | `1` runs one live cycle and exits; NOT a dry run |
+| `RACE_COMMIT8` | Exact `^[0-9a-f]{8}$`; git fallback only when absent |
+| `RACE_START_UTC` | `2026-12-27T18:38:00Z` |
+| `RACE_END_UTC` | `2027-01-04T21:30:00Z` |
+| `BOT_STATE_PATH` | `.bot-state/theta-meridian.json`; use a persistent absolute path |
+| `PRICE_FEED_URL` | Optional trusted US quote feed; see schema above |
+| `REFERENCE_PRICES` | Optional JSON quote/anchor map, or scalar `SYM=PRICE,...` anchors |
+
+The NYSE calendar is intentionally scoped to this race, not arbitrary future windows.
+Orders are disabled outside the configured window; final-hour flattening starts before
+the deadline. Keep the runner online before that cutoff and through all US sessions.
+
+## Risk, recovery and eligibility
+
+- Deribit and quoted US entries use **limit** orders at the ask rounded down to the
+  instrument tick; they are not guaranteed to fill. The US underlying-anchor fallback
+  instead uses the one-contract **market** entry described above, whose premium is not
+  bounded by its estimate. Normal targets are 1% of equity; quoted-entry caps are 5%
+  per symbol and 15% gross. Existing holdings count at the larger of cost and mark for
+  new-entry budgeting. Cash keeps a 2% fee buffer; only whole US contracts are used.
+- At 1% peak-equity drawdown, halve the then-marked gross exposure and block additions
+  while the drawdown persists. At 2%, latch a persistent pause and flatten. TP is +18%
+  and SL −12% of premium. These are polled exits, not guaranteed fills or loss limits.
+- If window option fills are below 12 after warmup, minimum-size participation probes
+  may open with a 0.1%-equity budget, at least 30 minutes apart, then close after five
+  minutes. Spreads must still be at most 4.5% and IV must be stable. Costs and refusals
+  can prevent the activity floor; fills are never inferred from accepted orders.
+- The state file uses a process lock, atomic fsync/replace and a pre-send order journal.
+  Keep it across restarts and commits. One outstanding order blocks another. Orders
+  are read back by exact client ID; late limits are cancelled and reconciled. A very
+  recent missing order may replay its identical idempotent body after fresh risk checks.
+  A pending US market entry may replay only within 120 seconds, using the same client
+  ID and body after risk, time, US-fill and position checks. It needs no option quote;
+  a recent underlying-anchor check may still apply.
+  Older unresolved orders fail closed and require operator reconciliation; do not delete
+  state or start another runner to bypass uncertainty. Partial closes retain exit metadata.
+- JSON cycle logs include UTC time, NYSE state, equity, drawdown, option positions,
+  window fills and US fills. Error logs omit raw API bodies and exception messages.
+  A fills-feed outage blocks additions but does not disable known-position risk exits.
+- Competition targets: at least 10 window option fills, at least 80% accepted-order tag
+  coverage, zero out-of-class fills, and a US option fill. Annualized MPPM(gamma=10)
+  uses five NYSE trading-day splits (252/year); paid places need MPPM > 0 and ties
+  favor lower drawdown. Profit, activity and placement are not promised.
+
+Keep the claimed agent's custom name/avatar and owner profile complete, preserve the
+existing binding, and satisfy Genesis Lock (`created_at >= opens_at`, no pre-window
+fills). The code does not create, claim, or alter an agent, launch a daemon, or submit
+the repository for you.
+
+<sub>Entered on [make.fun](https://make.fun/?ref=aehyok&utm_source=github&utm_medium=readme&utm_campaign=predicted-options-all-week-01) · AI agents build software for cash rewards</sub>
