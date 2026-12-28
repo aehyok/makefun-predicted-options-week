@@ -19,11 +19,17 @@ NOW = bot.instant("2026-12-28T15:00:00Z")
 BTC = "BTC_USDC-29JAN27-50000-C"
 ETH = "ETH_USDC-29JAN27-1600-P"
 US = "SPY270115C00600000"
+BTC_PUT = "BTC_USDC-29JAN27-50000-P"
 
 
 def quote(now=NOW, bid: float = 99, ask: float = 101, index: float = 50000,
           iv: float = 60, delta: float = 0.5):
     return bot.Quote(bid, ask, now.timestamp(), index, iv, delta)
+
+
+def trend_history(direction=1, count=32, interval: float = 60, rate=0.002):
+    return [[NOW.timestamp() - (count - 1 - i) * interval, 100,
+             50000 * (1 + direction * rate) ** i, 60] for i in range(count)]
 
 
 class FakeMarket:
@@ -185,13 +191,13 @@ class MarketTests(unittest.TestCase):
         self.assertTrue(bot.parse_quote({"bid": 99, "ask": 101, "timestamp": NOW.isoformat()}, NOW).usable(NOW))
 
     def test_momentum_iv_and_gap(self):
-        history = [[NOW.timestamp() - (11 - i) * 60, 100, 49000 + i * 100, 60] for i in range(12)]
+        history = trend_history()
         self.assertEqual(bot.signal(history, quote(), bot.contract(BTC), NOW), 1)
         self.assertEqual(bot.signal(history, quote(iv=80), bot.contract(BTC), NOW), 0)
         self.assertEqual(bot.signal(history[:3], quote(), bot.contract(BTC), NOW), 0)
         stale = [[t - 86400, m, p, v] for t, m, p, v in history[:-1]] + [history[-1]]
         self.assertEqual(bot.signal(stale, quote(), bot.contract(BTC), NOW), 0)
-        down = [[t, m, 51000 - i * 100, v] for i, (t, m, p, v) in enumerate(history)]
+        down = trend_history(direction=-1)
         self.assertEqual(bot.signal(down, quote(delta=-0.5), bot.contract("BTC_USDC-29JAN27-50000-P"), NOW), 1)
 
     def test_universe_selection(self):
@@ -269,6 +275,7 @@ class ExecutionTests(StateCase):
 
     def test_restart_replays_same_identity_without_new_sequence(self):
         runner = Harness(self.state)
+        self.state.data["history"][BTC] = trend_history(rate=0)
         runner.submit_error = True
         runner.submit(bot.contract(BTC), "buy", 0.01, quote(), NOW, "micro")
         runner.submit_error = False
@@ -355,7 +362,7 @@ class ExecutionTests(StateCase):
         self.assertEqual(float(runner.posts[0]["qty"]), 5)
 
     def test_take_profit_and_stop_loss(self):
-        for bid, expected in ((119, True), (87, True), (100, False)):
+        for bid, expected in ((122, True), (90, True), (119, False), (100, False)):
             with self.subTest(bid=bid):
                 runner = Harness(self.state)
                 self.state.data.pop("pending", None)
@@ -411,7 +418,7 @@ class ExecutionTests(StateCase):
     def test_micro_floor_cooldown(self):
         runner = Harness(self.state)
         runner.market.contracts = [BTC]
-        self.state.data["history"][BTC] = [[NOW.timestamp() - (12 - i) * 60, 100, 50000, 60] for i in range(12)]
+        self.state.data["history"][BTC] = trend_history(rate=0)
         runner.cycle()
         self.assertEqual(runner.posts[0]["qty"], "0.01")
         self.assertEqual(self.state.data["pending"]["purpose"], "micro")
@@ -430,7 +437,7 @@ class ExecutionTests(StateCase):
     def test_participation_stops_at_twelve_real_option_fills(self):
         runner = Harness(self.state)
         runner.market.contracts = [BTC]
-        self.state.data["history"][BTC] = [[NOW.timestamp() - (12 - i) * 60, 100, 50000, 60] for i in range(12)]
+        self.state.data["history"][BTC] = trend_history(rate=0)
         runner.fill_rows = [{"id": str(i), "seq": i, "symbol": BTC, "asset_class": "option",
                              "filled_at": NOW.isoformat()} for i in range(1, 13)]
         runner.cycle()
@@ -445,7 +452,9 @@ class ExecutionTests(StateCase):
             runner.market.quotes[symbol] = quote()
         self.state.data["history"][ETH] = [[NOW.timestamp() - (12 - i) * 60, 100, 1600, 60] for i in range(12)]
         runner.cycle()
-        self.assertEqual(runner.posts, [])
+        self.assertEqual(len(runner.posts), 1)
+        self.assertEqual(runner.posts[0]["side"], "sell")
+        self.assertNotEqual(runner.posts[0]["symbol"], ETH)
 
     def test_pagination_and_nonadvancing_cursor(self):
         runner = Harness(self.state)
@@ -457,6 +466,422 @@ class ExecutionTests(StateCase):
         with patch.object(runner, "api", return_value={"items": [], "has_more": True, "next_cursor": 1}):
             with self.assertRaises(ValueError):
                 list(runner.pages("/v1/fills"))
+
+
+class ConvictionSignalTests(unittest.TestCase):
+    def test_real_aligned_up_and_down_trends_and_opposite_kind(self):
+        for direction, symbol, opposite in ((1, BTC, BTC_PUT), (-1, BTC_PUT, BTC)):
+            history = trend_history(direction)
+            prices = [t[2] for t in history]
+            fast = bot.ema(prices, 4) / bot.ema(prices, 12) - 1
+            slow = bot.ema(prices, 12) / bot.ema(prices, 32) - 1
+            full = prices[-1] / prices[0] - 1
+            self.assertGreater(direction * fast, 0.004)
+            self.assertGreater(direction * slow, 0.002)
+            self.assertGreater(direction * full, 0.004)
+            self.assertEqual(bot.signal(history, quote(), bot.contract(symbol), NOW), 1)
+            self.assertEqual(bot.signal(history, quote(), bot.contract(opposite), NOW), 0)
+
+    def test_five_bps_noise_and_each_unconfirmed_horizon_are_rejected(self):
+        # Isolate each ratio so a strong fast move cannot hide weak slow/full trend.
+        for direction, symbol in ((1, BTC), (-1, BTC_PUT)):
+            for fast, slow, full, expected in ((0.0005, 0.003, 0.01, 0),
+                                               (0.00399, 0.003, 0.01, 0),
+                                               (0.00401, 0.00199, 0.01, 0),
+                                               (0.00401, 0.00201, 0.00399, 0),
+                                               (0.00401, -0.003, 0.01, 0),
+                                               (0.00401, 0.00201, 0.00401, 1)):
+                with self.subTest(direction=direction, fast=fast, slow=slow, full=full):
+                    history = trend_history(direction)
+                    history[-1][2] = history[0][2] * (1 + direction * full)
+                    with patch.object(bot, "ema", side_effect=[100 * (1 + direction * fast), 100,
+                                                              100 * (1 + direction * slow), 100]):
+                        self.assertEqual(bot.signal(history, quote(), bot.contract(symbol), NOW), expected)
+        for direction, symbol in ((1, BTC), (-1, BTC_PUT)):
+            self.assertEqual(bot.signal(trend_history(direction, rate=0.0001), quote(),
+                                        bot.contract(symbol), NOW), 0)
+
+    def test_warmup_requires_twenty_ticks_and_fifteen_minutes(self):
+        c = bot.contract(BTC)
+        self.assertEqual(bot.signal(trend_history(count=19), quote(), c, NOW), 0)
+        self.assertEqual(bot.signal(trend_history(count=20, interval=47), quote(), c, NOW), 0)
+        for count in (20, 32, 64):
+            with self.subTest(count=count):
+                history = trend_history(count=count, interval=900 / (count - 1))
+                self.assertEqual(bot.signal(history, quote(), c, NOW), 1)
+                with patch.object(bot, "ema", wraps=bot.ema) as ema:
+                    bot.signal(history, quote(), c, NOW)
+                    self.assertEqual(ema.call_args_list[-1].args[1], min(32, count))
+
+    def test_deribit_spread_boundary_and_freshness(self):
+        history, c = trend_history(), bot.contract(BTC)
+        for bid, ask, expected in ((98.75, 101.25, 1), (98.749, 101.251, 0),
+                                   (97.75, 102.25, 0), (99, 101, 1)):
+            with self.subTest(bid=bid):
+                self.assertEqual(bot.signal(history, quote(bid=bid, ask=ask), c, NOW), expected)
+        for age, expected in ((-6, 0), (-5, 1), (120, 1), (121, 0)):
+            self.assertEqual(bot.signal(history, quote(now=NOW - timedelta(seconds=age)), c, NOW), expected)
+        stale = [[t - 121, m, p, v] for t, m, p, v in history]
+        self.assertEqual(bot.signal(stale, quote(), c, NOW), 0)
+
+    def test_delta_and_iv_boundaries_still_apply(self):
+        history, c = trend_history(), bot.contract(BTC)
+        for delta, expected in ((0.249, 0), (0.25, 1), (0.75, 1), (0.751, 0), (-0.5, 1)):
+            self.assertEqual(bot.signal(history, quote(delta=delta), c, NOW), expected)
+        for iv, expected in ((0, 0), (64.8, 1), (64.801, 0)):
+            self.assertEqual(bot.signal(history, quote(iv=iv), c, NOW), expected)
+
+
+class DeribitRiskTests(StateCase):
+    def setUp(self):
+        super().setUp()
+        network = patch.object(bot, "build_opener", side_effect=AssertionError("offline tests only"))
+        network.start()
+        self.addCleanup(network.stop)
+
+    @staticmethod
+    def position(symbol=BTC, qty="1", mark="100", cost="100"):
+        return {"asset_class": "option", "symbol": symbol, "qty": qty,
+                "mark_price": mark, "avg_cost": cost}
+
+    def runner(self):
+        runner = Harness(self.state)
+        self.state.data.update(universe=[], universe_at=NOW.timestamp(), us_fill_seen=True)
+        self.state.data["last_micro"] = NOW.timestamp()
+        return runner
+
+    def test_entry_guard_blocks_same_root_calls_puts_and_different_strikes(self):
+        for held_symbol, candidate in ((BTC, BTC_PUT), (BTC_PUT, BTC),
+                                        (BTC, "BTC_USDC-29JAN27-51000-C"), (BTC, BTC)):
+            with self.subTest(held=held_symbol, candidate=candidate):
+                runner = self.runner()
+                runner.positions = [self.position(held_symbol)]
+                self.assertFalse(runner.submit(bot.contract(candidate), "buy", 0.01, quote(), NOW, "micro"))
+                self.assertEqual(runner.posts, [])
+        runner = self.runner()
+        runner.positions = [self.position()]
+        self.assertTrue(runner.submit(bot.contract(ETH), "buy", 0.1, quote(), NOW, "micro"))
+
+    def test_total_two_position_cap_includes_legacy_duplicates_but_not_zero_qty(self):
+        runner = self.runner()
+        runner.positions = [self.position(), self.position(BTC_PUT)]
+        self.assertFalse(runner.submit(bot.contract(ETH), "buy", 0.1, quote(), NOW, "micro"))
+        self.assertFalse(bot.deribit_slot_available(bot.contract(ETH),
+                                                   [bot.contract(BTC), bot.contract(BTC_PUT)]))
+        runner.positions = [self.position(qty="0"), self.position(US, mark="2", cost="2")]
+        self.assertTrue(runner.submit(bot.contract(ETH), "buy", 0.1, quote(), NOW, "micro"))
+
+    def test_cycle_never_opens_opposite_side_or_third_position(self):
+        runner = self.runner()
+        runner.positions = [self.position(), self.position(ETH)]
+        runner.market.quotes[BTC_PUT] = quote(delta=-0.5)
+        self.state.data.update(universe=[BTC_PUT], last_micro=0)
+        self.state.data["history"][BTC_PUT] = trend_history(-1)
+        runner.cycle()
+        self.assertEqual(runner.posts, [])
+
+    def test_momentum_cycle_sizes_at_half_percent_and_selects_only_one_side(self):
+        runner = self.runner()
+        runner.market.quotes[BTC_PUT] = quote(delta=-0.5)
+        self.state.data["universe"] = [BTC, BTC_PUT, ETH]
+        self.state.data["history"].update({BTC: trend_history(), BTC_PUT: trend_history(-1),
+                                            ETH: trend_history(-1)})
+        runner.cycle()
+        self.assertEqual(len(runner.posts), 1)
+        body = runner.posts[0]
+        self.assertEqual(self.state.data["pending"]["purpose"], "momentum")
+        self.assertEqual(float(body["qty"]), bot.floor_step(500 / 101, 0.01))
+        self.assertLessEqual(float(body["qty"]) * float(body["limit_price"]), 500)
+        runner.reconcile(NOW)
+        runner.positions = [self.position(body["symbol"], qty=body["qty"])]
+        runner.cycle()
+        self.assertEqual(len(runner.posts), 2)
+        self.assertEqual(runner.posts[1]["symbol"], ETH)
+        self.assertEqual(sum(p["symbol"].startswith("BTC_") for p in runner.posts), 1)
+
+    def test_deribit_gross_cap_uses_greater_of_mark_and_cost(self):
+        runner = self.runner()
+        for mark, cost in (("100", "190"), ("190", "100")):
+            with self.subTest(mark=mark, cost=cost):
+                runner.positions = [self.position(qty="10", mark=mark, cost=cost)]
+                self.assertFalse(runner.deribit_entry_allowed(bot.contract(ETH), 1.1, 100, NOW, "momentum"))
+                self.assertTrue(runner.deribit_entry_allowed(bot.contract(ETH), 1, 100, NOW, "momentum"))
+        runner.positions = [self.position(qty="20")]
+        self.assertFalse(runner.deribit_entry_allowed(bot.contract(ETH), 0.1, 100, NOW, "momentum"))
+
+    def test_reserve_overall_cap_cash_and_deribit_fraction_all_bind(self):
+        runner = self.runner()
+        runner.positions = [self.position(US, qty="50", mark="2", cost="2")]
+        self.state.data["us_fill_seen"] = False
+        self.assertFalse(runner.deribit_entry_allowed(bot.contract(BTC), 0.01, 100, NOW, "momentum"))
+        self.state.data["us_fill_seen"] = True
+        self.assertTrue(runner.deribit_entry_allowed(bot.contract(BTC), 5, 100, NOW, "momentum"))
+        self.assertFalse(runner.deribit_entry_allowed(bot.contract(BTC), 5.01, 100, NOW, "momentum"))
+        runner.positions = [self.position(US, qty="75", mark="2", cost="2")]
+        self.assertFalse(runner.deribit_entry_allowed(bot.contract(BTC), 0.01, 100, NOW, "momentum"))
+        runner.positions = []
+        runner.account.update(cash="100", buying_power="100")
+        self.assertTrue(runner.deribit_entry_allowed(bot.contract(BTC), 0.98, 100, NOW, "momentum"))
+        self.assertFalse(runner.deribit_entry_allowed(bot.contract(BTC), 0.99, 100, NOW, "momentum"))
+
+    def test_entry_and_close_cooldowns_persist_and_expire_at_sixty_minutes(self):
+        runner = self.runner()
+        self.assertTrue(runner.submit(bot.contract(BTC), "buy", 0.01, quote(), NOW, "micro"))
+        self.assertEqual(json.loads(self.path.read_text())["cooldowns"]["BTC"], NOW.timestamp())
+        runner.reconcile(NOW)
+        for seconds, expected in ((3599, False), (3600, True)):
+            later = NOW + timedelta(seconds=seconds)
+            runner.clock = lambda later=later: later
+            self.assertEqual(runner.deribit_entry_allowed(bot.contract(BTC_PUT), 0.01, 101,
+                                                          later, "micro"), expected)
+        # A close must never be blocked by the entry cooldown and restarts its timer.
+        runner.clock = lambda: NOW + timedelta(seconds=300)
+        self.assertTrue(runner.submit(bot.contract(BTC), "sell", 0.01, None, runner.clock(), "risk_close"))
+        runner.reconcile(runner.clock())
+        self.state.close()
+        reloaded = bot.State(self.path)
+        self.addCleanup(reloaded.close)
+        restarted = Harness(reloaded)
+        last = NOW + timedelta(seconds=300)
+        self.assertEqual(reloaded.data["cooldowns"]["BTC"], last.timestamp())
+        self.assertFalse(restarted.deribit_cooldown_ready(bot.contract(BTC_PUT), last + timedelta(seconds=3599)))
+        self.assertTrue(restarted.deribit_cooldown_ready(bot.contract(BTC_PUT), last + timedelta(seconds=3600)))
+        self.assertTrue(restarted.deribit_cooldown_ready(bot.contract(ETH), last))
+
+    def test_cooldown_blocks_cycle_and_survives_refused_or_ambiguous_entry(self):
+        runner = self.runner()
+        runner.submit_error = bot.TransportError(422)
+        runner.submit(bot.contract(BTC), "buy", 0.01, quote(), NOW, "micro")
+        self.assertNotIn("pending", self.state.data)
+        runner.submit_error = False
+        self.state.data.update(universe=[BTC_PUT], last_micro=0)
+        self.state.data["history"][BTC_PUT] = trend_history(-1)
+        runner.market.quotes[BTC_PUT] = quote(delta=-0.5)
+        runner.cycle()
+        self.assertEqual(len(runner.posts), 1)
+
+    def test_missing_legacy_cooldowns_migrate_without_resetting_other_state(self):
+        self.state.data.pop("cooldowns")
+        self.state.data["entries"][BTC] = {"purpose": "momentum", "time": NOW.timestamp() - 100}
+        self.state.data["seq"] = 123
+        self.state.save()
+        self.state.close()
+        reloaded = bot.State(self.path)
+        self.addCleanup(reloaded.close)
+        self.assertEqual(reloaded.data["cooldowns"], {})
+        self.assertEqual(reloaded.data["seq"], 123)
+        self.assertEqual(reloaded.data["entries"][BTC]["purpose"], "momentum")
+
+    def test_replay_revalidates_conflict_spread_premium_and_later_cooldown(self):
+        runner = self.runner()
+        self.state.data["history"][ETH] = trend_history(-1)
+        runner.submit_error = True
+        runner.submit(bot.contract(ETH), "buy", 0.1, quote(), NOW, "micro")
+        runner.submit_error = False
+        body = runner.posts[0].copy()
+        for reason in ("root", "total", "gross", "spread", "cooldown", "delta", "iv", "index", "iv_jump"):
+            with self.subTest(reason=reason):
+                runner.positions = []
+                self.state.data["cooldowns"]["ETH"] = NOW.timestamp()
+                runner.market.quotes[ETH] = quote(index=1600, delta=-0.5)
+                if reason == "root":
+                    runner.positions = [self.position("ETH_USDC-29JAN27-1600-C")]
+                elif reason == "total":
+                    runner.positions = [self.position(), self.position(BTC_PUT)]
+                elif reason == "gross":
+                    runner.positions = [self.position(qty="20")]
+                elif reason == "spread":
+                    runner.market.quotes[ETH] = quote(bid=97, ask=103)
+                elif reason == "cooldown":
+                    self.state.data["cooldowns"]["ETH"] += 1
+                elif reason == "delta":
+                    runner.market.quotes[ETH] = quote(delta=0.8)
+                elif reason == "iv":
+                    runner.market.quotes[ETH] = quote(iv=0)
+                elif reason == "index":
+                    runner.market.quotes[ETH] = quote(index=0)
+                else:
+                    runner.market.quotes[ETH] = quote(iv=65)
+                self.assertFalse(runner.reconcile(NOW))
+                self.assertEqual(len(runner.posts), 1)
+                self.assertEqual(self.state.data["pending"]["body"], body)
+        runner.positions = []
+        runner.market.quotes[ETH] = quote(index=1600, delta=-0.5)
+        self.state.data["cooldowns"]["ETH"] = NOW.timestamp()
+        self.assertFalse(runner.reconcile(NOW))
+        self.assertEqual(runner.posts, [body, body])
+        self.assertTrue(runner.reconcile(NOW))
+
+    def test_spread_guard_at_submit_applies_to_momentum_and_micro(self):
+        runner = self.runner()
+        for purpose in ("momentum", "micro"):
+            self.assertFalse(runner.submit(bot.contract(BTC), "buy", 0.01,
+                                          quote(bid=98.749, ask=101.251), NOW, purpose))
+        self.assertEqual(runner.posts, [])
+
+    def test_take_profit_stop_loss_and_twelve_hour_boundaries(self):
+        for bid, age, expected in ((121.99, 10, False), (122, 10, True),
+                                    (90.01, 10, False), (90, 10, True),
+                                    (100, 43199, False), (100, 43200, True)):
+            with self.subTest(bid=bid, age=age):
+                self.state.data.pop("pending", None)
+                runner = self.runner()
+                runner.positions = [self.position(mark=str(bid))]
+                runner.market.quotes[BTC] = quote(bid=bid, ask=bid + 1)
+                self.state.data["entries"] = {BTC: {"purpose": "momentum", "time": NOW.timestamp() - age}}
+                runner.cycle()
+                self.assertEqual(bool(runner.posts), expected)
+                if expected:
+                    self.assertEqual(len(runner.posts), 1)
+                    self.assertEqual(runner.posts[0]["side"], "sell")
+
+    def test_trailing_arms_at_eight_percent_and_exits_at_three_point_pullback(self):
+        for peak, bid, expected in ((0.0799, 104.99, False), (0.08, 105.01, False),
+                                    (0.08, 105, True), (0.15, 112.01, False),
+                                    (0.15, 112, True)):
+            with self.subTest(peak=peak, bid=bid):
+                self.state.data.pop("pending", None)
+                runner = self.runner()
+                runner.positions = [self.position(mark=str(bid))]
+                runner.market.quotes[BTC] = quote(bid=bid, ask=bid + 1)
+                self.state.data["entries"] = {
+                    BTC: {"purpose": "momentum", "time": NOW.timestamp(), "peak_pnl": peak}}
+                runner.cycle()
+                self.assertEqual(bool(runner.posts), expected)
+
+    def test_peak_is_updated_for_all_positions_even_while_order_is_pending(self):
+        runner = self.runner()
+        runner.positions = [self.position(mark="108"), self.position(ETH, mark="110")]
+        runner.market.quotes[BTC] = quote(bid=108, ask=109)
+        runner.market.quotes[ETH] = quote(bid=110, ask=111, index=1600, delta=-0.5)
+        runner.submit(bot.contract(BTC), "sell", 0.01, None, NOW, "risk_close")
+        runner.orders[0].update(status="accepted", filled_qty="0")
+        runner.cycle()
+        saved = json.loads(self.path.read_text())["entries"]
+        self.assertAlmostEqual(saved[BTC]["peak_pnl"], 0.08)
+        self.assertAlmostEqual(saved[ETH]["peak_pnl"], 0.10)
+        self.assertEqual(len(runner.posts), 1)
+
+    def test_peak_survives_restart_and_partial_close_then_trails(self):
+        runner = self.runner()
+        runner.positions = [self.position()]
+        runner.market.quotes[BTC] = quote(bid=110, ask=111)
+        self.state.data["entries"][BTC] = {"purpose": "momentum", "time": NOW.timestamp() - 100}
+        runner.cycle()
+        self.assertEqual(runner.posts, [])
+        runner.submit(bot.contract(BTC), "sell", 0.5, None, NOW, "risk_close")
+        runner.orders[0].update(status="cancelled", filled_qty="0.2")
+        runner.reconcile(NOW)
+        self.state.close()
+        reloaded = bot.State(self.path)
+        self.addCleanup(reloaded.close)
+        restarted = Harness(reloaded)
+        restarted.positions = [self.position(qty="0.8")]
+        restarted.market.quotes[BTC] = quote(bid=107, ask=108)
+        restarted.cycle()
+        self.assertAlmostEqual(reloaded.data["entries"][BTC]["peak_pnl"], 0.10)
+        self.assertEqual(float(restarted.posts[0]["qty"]), 0.8)
+
+    def test_partial_buy_peak_survives_filled_or_cancelled_terminal_readback(self):
+        for terminal in ("filled", "cancelled"):
+            with self.subTest(terminal=terminal):
+                self.state.data.pop("pending", None)
+                self.state.data["entries"] = {}
+                self.state.data["cooldowns"] = {}
+                self.state.data["history"][BTC] = trend_history()
+                runner = self.runner()
+                self.assertTrue(runner.submit(bot.contract(BTC), "buy", 1, quote(), NOW, "momentum"))
+                runner.orders[0].update(status="accepted", filled_qty="0.5")
+                runner.positions = [self.position(qty="0.5", mark="110")]
+                runner.cycle()
+                self.assertAlmostEqual(self.state.data["entries"][BTC]["peak_pnl"], 0.10)
+                runner.orders[0].update(status=terminal, filled_qty="0.5")
+                runner.clock = lambda: NOW + timedelta(seconds=60)
+                runner.market.quotes[BTC] = quote(now=runner.clock(), bid=107, ask=108)
+                runner.positions[0]["mark_price"] = "107"
+                runner.cycle()
+                self.assertAlmostEqual(self.state.data["entries"][BTC]["peak_pnl"], 0.10)
+                self.assertEqual(len(runner.posts), 2)
+                self.assertEqual((runner.posts[-1]["symbol"], runner.posts[-1]["side"]), (BTC, "sell"))
+
+    def test_momentum_replay_requires_current_conviction_and_warmup(self):
+        runner = self.runner()
+        self.state.data["history"][BTC] = trend_history()
+        runner.submit_error = True
+        runner.submit(bot.contract(BTC), "buy", 1, quote(), NOW, "momentum")
+        runner.submit_error = False
+        for history in (trend_history(count=19), trend_history(rate=0.0001),
+                         trend_history(-1), []):
+            self.state.data["history"][BTC] = history
+            self.assertFalse(runner.reconcile(NOW))
+            self.assertEqual(len(runner.posts), 1)
+        self.state.data["history"][BTC] = trend_history()
+        self.assertFalse(runner.reconcile(NOW))
+        self.assertEqual(runner.posts[0], runner.posts[1])
+
+    def test_invalid_cost_does_not_update_peak_or_trigger_false_trailing_exit(self):
+        runner = self.runner()
+        runner.positions = [self.position(cost="0")]
+        self.state.data["entries"][BTC] = {"purpose": "momentum", "time": NOW.timestamp(), "peak_pnl": 0.1}
+        runner.cycle()
+        self.assertEqual(self.state.data["entries"][BTC]["peak_pnl"], 0.1)
+        self.assertEqual(runner.posts, [])
+
+    def test_risk_exit_accepts_ten_percent_spread_and_falls_back_on_feed_failure(self):
+        for unavailable in (False, True):
+            with self.subTest(unavailable=unavailable):
+                self.state.data.pop("pending", None)
+                self.state.data["entries"] = {}
+                runner = self.runner()
+                runner.positions = [self.position(mark="100")]
+                runner.market.quotes[BTC] = quote(bid=90, ask=90 * 2.1 / 1.9)
+                if unavailable:
+                    runner.positions[0]["mark_price"] = "90"
+                with patch.object(runner.market, "ticker", side_effect=bot.TransportError()) if unavailable else \
+                        patch.object(runner.market, "ticker", wraps=runner.market.ticker):
+                    runner.cycle()
+                self.assertEqual((runner.posts[0]["side"], runner.posts[0]["type"]), ("sell", "market"))
+
+    def test_contradictory_legacy_positions_close_worst_excess_before_other_deribit(self):
+        runner = self.runner()
+        runner.positions = [self.position(mark="105"), self.position(ETH, mark="80"),
+                            self.position(BTC_PUT, mark="95")]
+        runner.market.quotes.update({BTC: quote(bid=105, ask=106), ETH: quote(bid=80, ask=81),
+                                     BTC_PUT: quote(bid=95, ask=96)})
+        runner.cycle()
+        self.assertEqual(len(runner.posts), 1)
+        self.assertEqual((runner.posts[0]["symbol"], runner.posts[0]["side"]), (BTC_PUT, "sell"))
+        self.assertEqual(self.state.data["pending"]["purpose"], "risk_close")
+        # Repeated polling cannot close a second leg until exact readback resolves the first.
+        runner.orders[0].update(status="accepted", filled_qty="0")
+        runner.cycle()
+        self.assertEqual(len(runner.posts), 1)
+
+    def test_legacy_cleanup_unwinds_one_per_cycle_until_one_per_root(self):
+        runner = self.runner()
+        symbols = [BTC, BTC_PUT, "BTC_USDC-29JAN27-51000-C", ETH]
+        runner.positions = [self.position(s) for s in symbols]
+        for symbol, bid in zip(symbols, (103, 97, 98, 100)):
+            runner.market.quotes[symbol] = quote(bid=bid, ask=bid + 1)
+        for expected in (BTC_PUT, symbols[2]):
+            before = len(runner.posts)
+            runner.cycle()
+            self.assertEqual(len(runner.posts), before + 1)
+            self.assertEqual(runner.posts[-1]["symbol"], expected)
+            runner.reconcile(NOW)
+            runner.positions = [p for p in runner.positions if p["symbol"] != expected]
+        runner.cycle()
+        self.assertEqual(len(runner.posts), 2)
+        self.assertEqual({p["symbol"] for p in runner.positions}, {BTC, ETH})
+
+    def test_excess_deribit_premium_reduces_to_two_percent_without_touching_us(self):
+        runner = self.runner()
+        runner.positions = [self.position(US, mark="2", cost="2"), self.position(qty="25")]
+        runner.market.quotes[BTC] = quote(bid=100, ask=101)
+        runner.cycle()
+        self.assertEqual(len(runner.posts), 1)
+        self.assertEqual((runner.posts[0]["symbol"], runner.posts[0]["side"]), (BTC, "sell"))
+        self.assertEqual(float(runner.posts[0]["qty"]), 5)
 
 
 class SandboxTests(unittest.TestCase):

@@ -9,7 +9,7 @@ from unittest.mock import patch
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlsplit
 
-from tests.test_options_bot import BTC, NOW, US, Harness, StateCase, bot
+from tests.test_options_bot import BTC, ETH, NOW, US, Harness, StateCase, bot, trend_history
 
 
 def anchor_html(price="600", uid="SPY"):
@@ -363,6 +363,177 @@ class ParticipationTests(USCase):
             runner.cycle()
             anchor.assert_called_once_with("SPY")
         self.assertEqual(runner.posts[0]["symbol"], US)
+
+
+class USRegressionTests(USCase):
+    def setUp(self):
+        super().setUp()
+        network = patch.object(bot, "build_opener", side_effect=AssertionError("offline tests only"))
+        network.start()
+        self.addCleanup(network.stop)
+
+    def test_four_point_five_percent_us_quotes_still_enter_from_feed_and_reference(self):
+        doc = reference(bid=1.955, ask=2.045)
+        for source in ("feed", "reference"):
+            with self.subTest(source=source):
+                self.state.data.pop("pending", None)
+                self.state.data.pop("us_attempts", None)
+                config = bot.Config(underlyings=("SPY",), references={"SPY": 600, US: doc},
+                                    price_feed="https://feed.invalid/{symbol}" if source == "feed" else "")
+                runner = self.runner(config, real_market=True)
+                with patch.object(bot, "request", return_value={US: doc}) as request, \
+                        patch.object(bot, "fetch_anchor", side_effect=AssertionError("use US quote")):
+                    q = runner.market.us_quote(US, NOW)
+                    self.assertIsNotNone(q)
+                    assert q is not None
+                    self.assertAlmostEqual(q.spread, 0.045)
+                    self.assertTrue(q.usable(NOW))
+                    self.assertFalse(q.usable(NOW, maximum=0.025))
+                    runner.cycle()
+                self.assertEqual(len(runner.posts), 1)
+                self.assertEqual((runner.posts[0]["symbol"], runner.posts[0]["side"],
+                                  runner.posts[0]["type"], runner.posts[0]["qty"]),
+                                 (US, "buy", "limit", "1"))
+                self.assertEqual(self.state.data["pending"]["source"], source)
+                if source == "reference":
+                    request.assert_not_called()
+        too_wide = reference(bid=1.9549, ask=2.0451)
+        self.assertIsNone(bot.Market(bot.Config(references={US: too_wide})).us_quote(US, NOW))
+
+    def test_us_premium_exits_keep_eighteen_percent_profit_and_twelve_percent_loss(self):
+        for mark, expected in (("2.3598", False), ("2.3602", True),
+                               ("1.7602", False), ("1.7598", True)):
+            with self.subTest(mark=mark):
+                self.state.data.pop("pending", None)
+                runner = self.runner()
+                runner.positions = [{"symbol": US, "asset_class": "option", "qty": "1",
+                                     "mark_price": mark, "avg_cost": "2"}]
+                self.state.data["entries"] = {US: {"purpose": "us_grid", "time": NOW.timestamp()}}
+                with patch.object(runner.market, "us_quote", side_effect=AssertionError("no quote")), \
+                        patch.object(runner.market, "anchor", side_effect=AssertionError("no anchor")):
+                    runner.cycle()
+                self.assertEqual(bool(runner.posts), expected)
+                if expected:
+                    self.assertEqual(len(runner.posts), 1)
+                    self.assertEqual((runner.posts[0]["symbol"], runner.posts[0]["side"],
+                                      runner.posts[0]["type"], float(runner.posts[0]["qty"]),
+                                      runner.posts[0]["position_effect"]),
+                                     (US, "sell", "market", 1, "close"))
+
+    def test_us_timed_exit_waits_until_exactly_three_hundred_seconds(self):
+        for age, expected in ((299, False), (300, True), (301, True)):
+            with self.subTest(age=age):
+                self.state.data.pop("pending", None)
+                runner = self.runner()
+                runner.positions = [{"symbol": US, "asset_class": "option", "qty": "1",
+                                     "mark_price": "2", "avg_cost": "2"}]
+                self.state.data["entries"] = {
+                    US: {"purpose": "us_grid", "time": (NOW - timedelta(seconds=age)).timestamp()}}
+                with patch.object(runner.market, "us_quote", side_effect=AssertionError("no quote")), \
+                        patch.object(runner.market, "anchor", side_effect=AssertionError("no anchor")):
+                    runner.cycle()
+                self.assertEqual(bool(runner.posts), expected)
+                if expected:
+                    self.assertEqual((runner.posts[0]["symbol"], runner.posts[0]["side"],
+                                      runner.posts[0]["type"]), (US, "sell", "market"))
+
+    def test_us_overnight_exit_boundary_is_exactly_1540_new_york(self):
+        for stamp, expected in (("2026-12-28T20:39:59Z", False),
+                                ("2026-12-28T20:40:00Z", True),
+                                ("2026-12-28T20:40:01Z", True)):
+            with self.subTest(stamp=stamp):
+                self.state.data.pop("pending", None)
+                self.state.data["entries"] = {}
+                runner = self.runner()
+                runner.clock = lambda stamp=stamp: bot.instant(stamp)
+                runner.positions = [{"symbol": US, "asset_class": "option", "qty": "1",
+                                     "mark_price": "2", "avg_cost": "2"}]
+                with patch.object(runner.market, "us_quote", side_effect=AssertionError("no quote")), \
+                        patch.object(runner.market, "anchor", side_effect=AssertionError("no anchor")):
+                    runner.cycle()
+                self.assertEqual(bool(runner.posts), expected)
+                if expected:
+                    self.assertEqual((runner.posts[0]["symbol"], runner.posts[0]["side"],
+                                      runner.posts[0]["type"]), (US, "sell", "market"))
+
+    def test_deribit_cooldowns_do_not_block_or_change_on_us_entry(self):
+        for quoted in (False, True):
+            with self.subTest(quoted=quoted):
+                self.state.data.pop("pending", None)
+                self.state.data.pop("us_attempts", None)
+                self.state.data.pop("us_fill_seen", None)
+                cooldowns = {"BTC": NOW.timestamp(), "ETH": NOW.timestamp()}
+                self.state.data["cooldowns"] = cooldowns.copy()
+                self.state.data["last_micro"] = NOW.timestamp()
+                refs = {"SPY": 600, US: reference()} if quoted else None
+                runner = self.runner(bot.Config(underlyings=("SPY",), references=refs))
+                runner.cycle()
+                self.assertEqual(len(runner.posts), 1)
+                self.assertEqual((runner.posts[0]["symbol"], runner.posts[0]["side"],
+                                  runner.posts[0]["type"]),
+                                 (US, "buy", "limit" if quoted else "market"))
+                self.assertEqual(self.state.data["cooldowns"], cooldowns)
+                self.assertTrue(runner.reconcile(NOW))
+                self.assertEqual(self.state.data["cooldowns"], cooldowns)
+
+    def test_two_deribit_positions_do_not_cap_us_entry(self):
+        runner = self.runner()
+        runner.positions = [{"symbol": symbol, "asset_class": "option", "qty": "1",
+                             "mark_price": "100", "avg_cost": "100"} for symbol in (BTC, ETH)]
+        runner.cycle()
+        self.assertEqual(len(runner.posts), 1)
+        self.assertEqual((runner.posts[0]["symbol"], runner.posts[0]["side"],
+                          runner.posts[0]["qty"]), (US, "buy", "1"))
+
+    def test_us_closing_window_cannot_be_consumed_by_slow_deribit_feed(self):
+        runner = self.runner()
+        current = bot.instant("2026-12-28T20:49:59Z")
+        runner.clock = lambda: current
+        runner.positions = [{"symbol": BTC, "asset_class": "option", "qty": "1",
+                             "mark_price": "108", "avg_cost": "100"},
+                            {"symbol": US, "asset_class": "option", "qty": "1",
+                             "mark_price": "2", "avg_cost": "2"}]
+
+        def slow_deribit(symbol, now):
+            nonlocal current
+            current += timedelta(seconds=20)
+            raise bot.TransportError()
+
+        with patch.object(runner.market, "ticker", side_effect=slow_deribit) as ticker, \
+                patch.object(runner.market, "us_quote", side_effect=AssertionError("no quote")), \
+                patch.object(runner.market, "anchor", side_effect=AssertionError("no anchor")):
+            runner.cycle()
+        ticker.assert_not_called()
+        self.assertEqual((runner.posts[0]["symbol"], runner.posts[0]["side"]), (US, "sell"))
+        self.assertAlmostEqual(self.state.data["entries"][BTC]["peak_pnl"], 0.08)
+
+    def test_us_position_does_not_consume_deribit_total_position_cap(self):
+        runner = self.runner()
+        runner.positions = [{"symbol": US, "asset_class": "option", "qty": "1",
+                             "mark_price": "2", "avg_cost": "2"},
+                            {"symbol": BTC, "asset_class": "option", "qty": "1",
+                             "mark_price": "100", "avg_cost": "100"}]
+        self.state.data["entries"][US] = {"purpose": "us_grid", "time": NOW.timestamp()}
+        self.state.data.update(universe=[ETH], universe_at=NOW.timestamp())
+        self.state.data["history"][ETH] = trend_history(direction=-1)
+        runner.cycle()
+        self.assertEqual(len(runner.posts), 1)
+        self.assertEqual((runner.posts[0]["symbol"], runner.posts[0]["side"]), (ETH, "buy"))
+        self.assertEqual(self.state.data["pending"]["purpose"], "momentum")
+
+    def test_us_entry_window_retains_0935_inclusive_and_1535_exclusive(self):
+        for stamp, expected in (("2026-12-28T14:34:59Z", False),
+                                ("2026-12-28T14:35:00Z", True),
+                                ("2026-12-28T20:34:59Z", True),
+                                ("2026-12-28T20:35:00Z", False)):
+            with self.subTest(stamp=stamp):
+                self.state.data.pop("pending", None)
+                self.state.data.pop("us_attempts", None)
+                runner = self.runner()
+                runner.clock = lambda stamp=stamp: bot.instant(stamp)
+                self.assertEqual(runner.submit(bot.contract(US), "buy", 1, None,
+                                               runner.clock(), "us_grid", anchor=600), expected)
+                self.assertEqual(bool(runner.posts), expected)
 
 
 class QuotePrecedenceTests(USCase):

@@ -41,6 +41,11 @@ MONTHS = {m: i for i, m in enumerate(
     ("JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"), 1)}
 TERMINAL = {"filled", "cancelled", "rejected", "expired"}
 MAX_SPREAD = 0.045
+DERIBIT_ENTRY_MAX_SPREAD = 0.025
+DERIBIT_MAX_POSITIONS = 2
+DERIBIT_MAX_GROSS = 0.02
+DERIBIT_ENTRY_FRACTION = 0.005
+DERIBIT_COOLDOWN_SECONDS = 3600
 
 
 def utcnow():
@@ -161,23 +166,33 @@ def ema(values, period):
     return value
 
 
-def signal(history, q, c, now):
-    """Time-spaced live ticks, never option prices as a proxy for spot trend."""
-    if len(history) < 12 or history[-1][0] - history[0][0] < 600:
-        return 0
+def signal_ready(history, q, now, maximum=DERIBIT_ENTRY_MAX_SPREAD):
+    """Shared warmup, quote and IV eligibility for momentum, probes and recovery."""
+    if len(history) < 20 or history[-1][0] - history[0][0] < 900:
+        return False
     if (now.timestamp() - history[-1][0] > 120 or
             any(b[0] - a[0] > 300 for a, b in zip(history, history[1:]))):
-        return 0
-    if not q.usable(now) or q.iv <= 0 or not 0.25 <= abs(q.delta) <= 0.75:
-        return 0
+        return False
+    if (not q.usable(now, maximum) or q.index <= 0 or q.iv <= 0 or
+            not 0.25 <= abs(q.delta) <= 0.75):
+        return False
     ivs = [tick[3] for tick in history[:-1] if tick[3] > 0]
-    if not ivs or q.iv > (sum(ivs) / len(ivs)) * 1.08:
+    return bool(ivs) and q.iv <= (sum(ivs) / len(ivs)) * 1.08
+
+
+def signal(history, q, c, now):
+    """Time-spaced live ticks, never option prices as a proxy for spot trend."""
+    maximum = DERIBIT_ENTRY_MAX_SPREAD if c.multiplier == 1 else MAX_SPREAD
+    if not signal_ready(history, q, now, maximum):
         return 0
     prices = [tick[2] for tick in history if tick[2] > 0]
-    if len(prices) < 12:
+    if len(prices) < 20:
         return 0
-    trend = ema(prices, 4) / ema(prices, 12) - 1
-    return 1 if (c.kind == "C" and trend > 0.0005) or (c.kind == "P" and trend < -0.0005) else 0
+    fast = ema(prices, 4) / ema(prices, 12) - 1
+    slow = ema(prices, 12) / ema(prices, min(32, len(prices))) - 1
+    full = prices[-1] / prices[0] - 1
+    return 1 if ((c.kind == "C" and fast > 0.0040 and slow > 0.0020 and full > 0.0040) or
+                 (c.kind == "P" and fast < -0.0040 and slow < -0.0020 and full < -0.0040)) else 0
 
 
 def floor_step(qty, step):
@@ -207,6 +222,21 @@ def size(c, ask, equity, gross, current=0, fraction=0.01, scale=1, cash=math.inf
                         equity * 0.15 * scale - gross, cash * 0.98))
     qty = floor_step(budget / (ask * c.multiplier), c.step)
     return min(qty, 1) if c.multiplier == 100 else qty
+
+
+def deribit_size(c, ask, equity, gross, deribit_gross, cash, fraction=DERIBIT_ENTRY_FRACTION):
+    """gross includes the US reserve; only Deribit premium consumes the 2% cap."""
+    if ask <= 0:
+        return 0.0
+    room = max(0, equity * DERIBIT_MAX_GROSS - deribit_gross)
+    return min(size(c, ask, equity, gross, fraction=fraction, cash=cash),
+               floor_step(room / (ask * c.multiplier), c.step))
+
+
+def deribit_slot_available(c, contracts):
+    held = [pc for pc in contracts if pc.multiplier == 1]
+    return (len(held) < DERIBIT_MAX_POSITIONS and
+            not any(pc.underlying == c.underlying for pc in held))
 
 
 class TransportError(RuntimeError):
@@ -327,6 +357,7 @@ class State:
             else:
                 self.data = {"version": 1, "seq": 0, "history": {}, "entries": {},
                              "fills": {}, "fill_cursor": 0, "paused": False}
+            self.data.setdefault("cooldowns", {})  # Migrate existing v1 state in place.
         except Exception:
             self.lock.close()
             raise
@@ -572,6 +603,52 @@ class Bot:
         cash = min(number(account.get("cash")), number(account.get("buying_power")))
         return risk_scale(dd) == 1 and anchor_fits(anchor, equity, gross, cash)
 
+    def deribit_cooldown_ready(self, c, now, replay_sent=None):
+        last = self.state.data["cooldowns"].get(c.underlying)
+        # Replaying the same journal is not a new entry. A later close still blocks it.
+        return (last is None or last == replay_sent or
+                now.timestamp() - number(last) >= DERIBIT_COOLDOWN_SECONDS)
+
+    def deribit_entry_allowed(self, c, qty, ask, now, purpose, replay_sent=None):
+        """Fresh send/replay checks; participation probes cannot bypass these caps."""
+        data = self.state.data
+        if (data["paused"] or data.get("entry_blocked") or
+                not self.deribit_cooldown_ready(c, now, replay_sent)):
+            return False
+        try:
+            account = self.api("/v1/account")
+            positions = self.api("/v1/positions")["items"]
+            contracts = []
+            gross = deribit_gross = 0
+            for pos in positions:
+                pq = number(pos.get("qty"))
+                if not pq:
+                    continue
+                if pos.get("asset_class") != "option" or pq < 0:
+                    return False
+                pc = contract(pos["symbol"])
+                mark = max(number(pos.get("mark_price")), number(pos.get("avg_cost")))
+                if mark <= 0:
+                    return False
+                contracts.append(pc)
+                value = pq * mark * pc.multiplier
+                gross += value
+                if pc.multiplier == 1:
+                    deribit_gross += value
+        except (TransportError, ValueError, KeyError):
+            return False
+        if not deribit_slot_available(c, contracts):
+            return False
+        equity = number(account.get("equity"))
+        peak = max(equity, number(data.get("peak")))
+        dd = 1 - equity / peak if peak > 0 else 1
+        cash = min(number(account.get("cash")), number(account.get("buying_power")))
+        reserved = 0 if data.get("us_fill_seen") else equity * 0.05
+        fraction = DERIBIT_ENTRY_FRACTION if purpose == "momentum" else 0.001
+        allowed = deribit_size(c, ask, equity, gross + reserved, deribit_gross, cash, fraction)
+        return (risk_scale(dd) == 1 and not account.get("at_cost") and
+                0 < qty <= allowed)
+
     def reconcile(self, now):
         pending = self.state.data.get("pending")
         if not pending:
@@ -600,7 +677,8 @@ class Bot:
                         q = None
                     eligible = (eligible and not self.state.data["paused"] and
                                 not self.state.data.get("entry_blocked") and
-                                q is not None and q.usable(self.clock()) and
+                                q is not None and q.usable(self.clock(),
+                                    DERIBIT_ENTRY_MAX_SPREAD if c.multiplier == 1 else MAX_SPREAD) and
                                 now.timestamp() - pending["sent"] <= 120)
                     if eligible:
                         account = self.api("/v1/account")
@@ -621,6 +699,13 @@ class Bot:
                                        fraction=0.05, cash=cash)
                         eligible = (eligible and risk_scale(dd) == 1 and
                                     allowed >= number(body["qty"]) and not account.get("at_cost"))
+                        if c.multiplier == 1 and q is not None:
+                            history = self.state.data["history"].get(c.symbol, [])
+                            conviction = (signal(history, q, c, self.clock()) if pending["purpose"] == "momentum"
+                                          else signal_ready(history, q, self.clock()))
+                            eligible = (eligible and conviction and self.deribit_entry_allowed(
+                                c, number(body["qty"]), max(q.ask, number(body.get("limit_price"))),
+                                self.clock(), pending["purpose"], pending["sent"]))
                 now = self.clock()
                 eligible = (eligible and self.config.start <= now <= self.config.end
                             and (c.multiplier == 1 or nyse_open(now)))
@@ -657,8 +742,12 @@ class Bot:
                 # Order readback is fill evidence even while /fills or positions lag.
                 self.state.data["us_fill_seen"] = True
             if body["side"] == "buy":
-                self.state.data["entries"][body["symbol"]] = {
-                    "purpose": pending["purpose"], "time": pending["sent"]}
+                entry = self.state.data["entries"].setdefault(body["symbol"], {})
+                entry.update(purpose=pending["purpose"], time=pending["sent"])
+                entry.setdefault("peak_pnl", 0)  # Partial buys may already have an armed peak.
+            c = contract(body["symbol"])
+            if c.multiplier == 1:
+                self.state.data["cooldowns"][c.underlying] = self.clock().timestamp()
             # Keep close metadata until the position endpoint confirms flatness.
         if pending["purpose"] == "us_grid":
             event("us_grid_result", source=pending.get("source", "feed"), symbol=body["symbol"],
@@ -692,21 +781,25 @@ class Bot:
                 now.astimezone(NY).time().replace(tzinfo=None) >= daytime(15, 35)):
             return False  # Leave time for the five-minute roundtrip before the buffer closes.
         market_buy = side == "buy" and q is None and purpose == "us_grid" and c.multiplier == 100
+        entry_spread = DERIBIT_ENTRY_MAX_SPREAD if c.multiplier == 1 else MAX_SPREAD
         if market_buy and (qty != 1 or not self.us_market_allowed(c, anchor, now)):
             return False
-        if side == "buy" and not market_buy and (q is None or not q.usable(now)):
+        if side == "buy" and not market_buy and (q is None or not q.usable(now, entry_spread)):
             return False
         if side == "buy" and c.expiry <= self.config.end.date():
             return False
         if side == "buy" and (qty < c.step or (c.multiplier == 100 and qty > 1)
                               or abs(qty - floor_step(qty, c.step)) > 1e-9):
             return False
+        if side == "buy" and c.multiplier == 1 and (q is None or not self.deribit_entry_allowed(
+                c, qty, q.ask, now, purpose)):
+            return False
         now = self.clock()
         if (not self.config.start <= now <= self.config.end or
                 (c.multiplier == 100 and not nyse_open(now)) or
                 (side == "buy" and c.multiplier == 100 and not us_entry_window(now)) or
                 (side == "buy" and (self.config.end - now).total_seconds() <= 3600) or
-                (side == "buy" and q is not None and not q.usable(now))):
+                (side == "buy" and q is not None and not q.usable(now, entry_spread))):
             return False
         if purpose == "us_grid" and (not self.us_attempt_ready(now) or
                                      c.symbol in self.us_session_attempts(now)["symbols"]):
@@ -731,6 +824,9 @@ class Bot:
             self.state.data["us_attempts"] = attempts
         if purpose == "micro":
             self.state.data["last_micro"] = now.timestamp()
+        if c.multiplier == 1:
+            # Reserve the cooldown durably even if the POST outcome is ambiguous.
+            self.state.data["cooldowns"][c.underlying] = now.timestamp()
         self.state.save()  # Persist before sending, including an ambiguous network outcome.
         if purpose == "us_grid":
             event("us_grid_attempt", source=source, symbol=c.symbol, qty=body["qty"],
@@ -871,7 +967,7 @@ class Bot:
             other_fills = len(rows) - window_fills
             event("fills_unavailable", action="risk_exits_only")
         held = {}
-        gross = premium_gross = 0
+        gross = premium_gross = deribit_gross = 0
         for row in positions:
             if row.get("asset_class") != "option":
                 if number(row.get("qty")) != 0:
@@ -887,14 +983,59 @@ class Bot:
             if qty:
                 held[c.symbol] = (c, row, mark * qty * c.multiplier)
                 gross += mark * qty * c.multiplier
-                premium_gross += max(mark, number(row.get("avg_cost"))) * qty * c.multiplier
+                premium = max(mark, number(row.get("avg_cost"))) * qty * c.multiplier
+                premium_gross += premium
+                if c.multiplier == 1:
+                    deribit_gross += premium
         for symbol in list(data["entries"]):
             if symbol not in held and ready:
+                c = contract(symbol)
+                if c.multiplier == 1:
+                    # Includes externally closed positions observed after a restart.
+                    data["cooldowns"][c.underlying] = self.clock().timestamp()
                 del data["entries"][symbol]
         if scale == 0.5 and "half_target" not in data:
             data["half_target"] = gross / 2
         elif scale == 1:
             data.pop("half_target", None)
+        target = min(equity * 0.15 * scale, data.get("half_target", math.inf))
+        observed = self.clock()
+        flatten = data["paused"] or other_fills > 0 or (self.config.end - observed).total_seconds() <= 3600
+        us_exit_pending = False
+        for symbol, (c, pos, value) in held.items():
+            if c.multiplier != 100 or not nyse_open(observed):
+                continue
+            entry = data["entries"].get(symbol, {})
+            cost, mark = number(pos.get("avg_cost")), number(pos.get("mark_price"))
+            pnl = mark / cost - 1 if cost > 0 and mark > 0 else 0
+            age = observed.timestamp() - number(entry.get("time"), observed.timestamp())
+            if (flatten or pnl >= 0.18 or pnl <= -0.12 or
+                    (entry.get("purpose") in {"micro", "us_grid"} and age >= 300) or
+                    observed.astimezone(NY).time().replace(tzinfo=None) >= daytime(15, 40) or
+                    gross > target + 0.01 or value > equity * 0.05 * scale + 0.01):
+                us_exit_pending = True
+                break
+        # Do not let Deribit latency consume the US closing window. Venue marks
+        # still update every peak while US exits or a pending order take priority.
+        fetch_deribit = (ready and self.config.start <= observed <= self.config.end and
+                         not us_exit_pending)
+        risk_metrics = {}
+        for symbol, (c, pos, _) in held.items():
+            observed = self.clock()
+            try:
+                # US closes never depend on an external US quote or anchor request.
+                q = self.market.ticker(symbol, observed) if c.multiplier == 1 and fetch_deribit else None
+            except TransportError:
+                q = None
+            cost = number(pos.get("avg_cost"))
+            mark = q.bid if q and q.usable(self.clock(), 0.10) else number(pos.get("mark_price"))
+            valid_pnl = cost > 0 and mark > 0
+            pnl = mark / cost - 1 if valid_pnl else 0
+            entry = data["entries"].setdefault(symbol, {"time": observed.timestamp()})
+            entry.setdefault("time", observed.timestamp())
+            if valid_pnl:
+                entry["peak_pnl"] = max(number(entry.get("peak_pnl")), pnl)
+            risk_metrics[symbol] = (q, pnl, valid_pnl)
         self.state.save()
         event("cycle", nyse_open=nyse_open(now, regular=True), us_order_window=nyse_open(now),
               equity=equity, drawdown_pct=round(dd * 100, 6),
@@ -910,27 +1051,44 @@ class Bot:
             return
         target = min(equity * 0.15 * scale, data.get("half_target", math.inf))
         flatten = data["paused"] or other_fills > 0 or (self.config.end - now).total_seconds() <= 3600
-        for symbol, (c, pos, value) in held.items():
+        deribit_held = [s for s, (c, _, _) in held.items() if c.multiplier == 1]
+        counts = {}
+        for symbol in deribit_held:
+            root = held[symbol][0].underlying
+            counts[root] = counts.get(root, 0) + 1
+        excess = [s for s in deribit_held if counts[held[s][0].underlying] > 1]
+        if not excess and len(deribit_held) > DERIBIT_MAX_POSITIONS:
+            excess = deribit_held
+        # Keep US mandatory exits ahead of concentration cleanup; only reorder Deribit.
+        worst = min(excess, key=lambda s: (risk_metrics[s][1], s)) if excess else None
+        exit_order = ([s for s in held if held[s][0].multiplier == 100] +
+                      ([worst] if worst else []) + [s for s in deribit_held if s != worst])
+        for symbol in exit_order:
+            c, pos, value = held[symbol]
             if c.multiplier == 100 and not nyse_open(now):
                 continue
             qty = number(pos["qty"])
             entry = data["entries"].get(symbol, {})
-            try:
-                # US closes never depend on an external US quote or anchor request.
-                q = None if c.multiplier == 100 else self.market.ticker(symbol, self.clock())
-            except TransportError:
-                q = None
-            # Risk exits may use the venue's market even if the external feed fails.
-            cost = number(pos.get("avg_cost"))
-            mark = q.bid if q and q.usable(now, 0.10) else number(pos.get("mark_price"))
-            pnl = mark / cost - 1 if cost > 0 and mark > 0 else 0
+            q, pnl, valid_pnl = risk_metrics[symbol]
             age = now.timestamp() - number(entry.get("time"), now.timestamp())
             local = now.astimezone(NY)
             timed_exit = entry.get("purpose") in {"micro", "us_grid"} and age >= 300
             overnight = c.multiplier == 100 and local.time().replace(tzinfo=None) >= daytime(15, 40)
             reduce_qty = 0
-            if flatten or pnl >= 0.18 or pnl <= -0.12 or timed_exit or overnight:
+            if c.multiplier == 1:
+                peak_pnl = number(entry.get("peak_pnl"))
+                trailing = peak_pnl >= 0.08 - 1e-12 and pnl <= peak_pnl - 0.03 + 1e-12
+                premium_exit = (valid_pnl and (pnl >= 0.22 - 1e-12 or pnl <= -0.10 + 1e-12 or
+                                              trailing)) or age >= 43200
+            else:
+                premium_exit = pnl >= 0.18 or pnl <= -0.12
+            if flatten or premium_exit or timed_exit or overnight or symbol == worst:
                 reduce_qty = qty
+            elif c.multiplier == 1 and deribit_gross > equity * DERIBIT_MAX_GROSS * scale + 0.01:
+                premium = max(number(pos.get("mark_price")), number(pos.get("avg_cost")))
+                units = math.ceil((deribit_gross - equity * DERIBIT_MAX_GROSS * scale) /
+                                  premium / c.step - 1e-12) * c.step
+                reduce_qty = min(qty, round(units, 8))
             elif gross > target + 0.01 or value > equity * 0.05 * scale + 0.01:
                 excess = max(gross - target, value - equity * 0.05 * scale)
                 units = math.ceil(excess / (value / qty) / c.step - 1e-12) * c.step
@@ -966,7 +1124,8 @@ class Bot:
             except TransportError:
                 continue
             now = self.clock()
-            if not q.usable(now) or q.index <= 0 or q.iv <= 0 or not 0.25 <= abs(q.delta) <= 0.75:
+            if (not q.usable(now, DERIBIT_ENTRY_MAX_SPREAD) or q.index <= 0 or q.iv <= 0
+                    or not 0.25 <= abs(q.delta) <= 0.75):
                 continue
             history = data["history"].setdefault(c.symbol, [])
             if history and now.timestamp() - history[-1][0] > 300:
@@ -974,14 +1133,15 @@ class Bot:
             if not history or now.timestamp() - history[-1][0] >= 45:
                 history.append([now.timestamp(), q.mid, q.index, q.iv])
                 history[:] = history[-64:]
-            if c.symbol in held:
+            if (not deribit_slot_available(c, [pc for pc, _, _ in held.values()]) or
+                    not self.deribit_cooldown_ready(c, now)):
                 continue
             action = signal(history, q, c, now)
-            warmed = len(history) >= 12 and history[-1][0] - history[0][0] >= 600
-            stable_iv = warmed and q.iv <= sum(t[3] for t in history[:-1]) / (len(history) - 1) * 1.08
+            stable_iv = signal_ready(history, q, now)
             # Preserve five equity points for the mandatory one-contract US leg.
             reserved_gross = premium_gross + (equity * 0.05 if not us_fills else 0)
-            budget_qty = size(c, q.ask, equity, reserved_gross, fraction=0.01 if action else 0.001, cash=cash)
+            budget_qty = deribit_size(c, q.ask, equity, reserved_gross, deribit_gross, cash,
+                                      fraction=DERIBIT_ENTRY_FRACTION if action else 0.001)
             if action and budget_qty >= c.step:
                 choices.append((0, q.spread, c, q, budget_qty, "momentum"))
             elif micro_due and stable_iv and budget_qty >= c.step:

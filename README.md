@@ -5,8 +5,8 @@
 # Theta Meridian Options
 
 A Python 3.13, standard-library-only, long-options bot for `predicted-options-all-week-01`.
-Underlying BTC/ETH momentum selects calls or puts; tight spreads, stable IV and small
-premium budgets control entries. This is not an option-writing/theta-harvesting strategy.
+Aligned multi-horizon BTC/ETH momentum selects calls or puts; tight spreads, stable
+IV and small premium budgets control entries. This is not an option-writing/theta-harvesting strategy.
 See [STRATEGY.md](STRATEGY.md) for the trading rules.
 
 ## Two separate entrypoints
@@ -48,6 +48,41 @@ python3 python/main.py         # continuous LIVE trading
 Use the submitted commit's exact eight lowercase hex characters; never point at an old
 commit merely to bypass validation. If `RACE_COMMIT8` is absent, the runner resolves git
 itself. No key is needed for tests, the sandbox, or `--public-check`. Never commit keys.
+
+## Deribit signal and concentration limits
+
+Momentum entries require at least 20 live ticks spanning 900 seconds (15 minutes).
+Keep up to 64 ticks, at least 45 seconds apart, and rewarm after a gap over 300
+seconds. The latest history tick must be within 120 seconds. With underlying index
+prices (not option mids), compute:
+
+- `fast = EMA(4) / EMA(12) - 1`
+- `slow = EMA(12) / EMA(min(32, tick_count)) - 1`
+- `full = last_price / first_price - 1` over the retained history
+
+Buy a call only when fast > 0.0040, slow > 0.0020 and full > 0.0040. Buy a put only
+when fast < -0.0040, slow < -0.0020 and full < -0.0040. Thus a 5 bps EMA wiggle
+does not qualify. Require positive index/IV, absolute delta in [0.25, 0.75], and
+current IV <= 1.08 times the average of prior positive history IVs.
+
+New Deribit entries, including probes and missing-order replays, require positive
+uncrossed bid/ask, spread <= 2.5% of mid (`DERIBIT_ENTRY_MAX_SPREAD = 0.025`), and
+quote age from -5 through 120 seconds. Book-summary discovery may still retain
+contracts with spreads up to 4.5%; the tighter entry check always applies.
+
+Hold at most one Deribit position per underlying (BTC or ETH), at most two total.
+No same-root additions or simultaneous calls/puts, regardless of strike or expiry.
+Ordinary momentum entries budget at most 0.5% of equity; Deribit gross premium is
+capped at 2.0% of equity, independently of the 15% overall option cap and the 5% US
+equity reserve. US positions do not consume Deribit slots or its premium cap.
+
+Persist a 3600-second (60-minute) per-underlying entry/close cooldown in
+`state["cooldowns"]`. This also gates probes and opposite-side entries, never
+required closes. Reserve the timer before sending (including refused or ambiguous
+orders), refresh it on confirmed fills or observed flatness, and retain it across
+restarts. Eligible identical-order recovery can reuse its own timer but cannot
+bypass a later action's cooldown. Fresh position, premium, equity and cash checks
+at send/recovery time enforce the caps even outside candidate selection.
 
 ## US option leg and NYSE-grid eligibility
 
@@ -142,16 +177,39 @@ the deadline. Keep the runner online before that cutoff and through all US sessi
 - Deribit and quoted US entries use **limit** orders at the ask rounded down to the
   instrument tick; they are not guaranteed to fill. The US underlying-anchor fallback
   instead uses the one-contract **market** entry described above, whose premium is not
-  bounded by its estimate. Normal targets are 1% of equity; quoted-entry caps are 5%
-  per symbol and 15% gross. Existing holdings count at the larger of cost and mark for
-  new-entry budgeting. Cash keeps a 2% fee buffer; only whole US contracts are used.
+  bounded by its estimate. Normal Deribit targets are 0.5% of equity with a 2.0%
+  Deribit-only gross premium cap; retain 5% per-symbol and 15% overall gross caps.
+  Size from the ask before tick rounding. Existing holdings count at the larger of
+  cost and mark for new-entry budgeting and the Deribit premium cap. Cash keeps a
+  2% fee buffer; BTC quantities step by 0.01, ETH by 0.1, and US buys use one whole
+  100-share-multiplier contract. Excess Deribit premium is reduced in step-rounded
+  serialized risk closes.
 - At 1% peak-equity drawdown, halve the then-marked gross exposure and block additions
-  while the drawdown persists. At 2%, latch a persistent pause and flatten. TP is +18%
-  and SL −12% of premium. These are polled exits, not guaranteed fills or loss limits.
+  while the drawdown persists; the 2% Deribit / 5% per-symbol / 15% overall reduction
+  caps also scale down by half. At 2%, latch a persistent pause and flatten. The
+  last race hour is exit-only. These are polled exits, not guaranteed fills or loss limits.
+- Deribit premium exits: TP >= +22%, SL <= −10%, or 12-hour maximum hold
+  (`age >= 43200`). A trailing profit lock arms at `peak_pnl >= 0.08` and exits at
+  `pnl <= peak_pnl - 0.03`: a three-percentage-point pullback in premium return.
+  Persist `entries[symbol].peak_pnl` each cycle when mark/cost is valid, including
+  while orders are pending. Use fresh bids with spread <= 10% for Deribit risk P&L,
+  otherwise venue marks; feed loss does not prevent required market closes. Peaks
+  survive restarts, partial buys and partial closes. While orders are pending or
+  a US risk close is due, venue marks update peaks without waiting on Deribit feeds.
+  Unknown legacy entry times start at first observation rather than inventing
+  historical timestamps. US premium exits remain
+  +18% TP / −12% SL with venue marks, 300-second timed close and 15:40 NY overnight
+  close; no Deribit trailing/12-hour rule is applied to US holdings.
+- Unwind legacy concentration one worst-PnL excess Deribit position per cycle via
+  `risk_close`, selecting from roots with more than one holding (or all Deribit
+  holdings for a total-count-only breach). Repeat until one per root and at most
+  two total. Do not classify US holdings as excess; required US exits take priority.
 - If window option fills are below 12 after warmup, minimum-size participation probes
-  may open with a 0.1%-equity budget, at least 30 minutes apart, then close after five
-  minutes. Spreads must still be at most 4.5% and IV must be stable. Costs and refusals
-  can prevent the activity floor; fills are never inferred from accepted orders.
+  may open with a 0.1%-equity budget, at least 30 minutes apart globally and subject
+  to the longer per-root 60-minute entry/close cooldown, then close after five
+  minutes. Probes are exempt from momentum confirmation, not the 20-tick/15-minute
+  warmup, stable IV, 2.5% spread, delta, position or premium limits. Costs and
+  refusals can prevent the activity floor; fills are never inferred from accepted orders.
 - The state file uses a process lock, atomic fsync/replace and a pre-send order journal.
   Keep it across restarts and commits. One outstanding order blocks another. Orders
   are read back by exact client ID; late limits are cancelled and reconciled. A very
@@ -159,6 +217,8 @@ the deadline. Keep the runner online before that cutoff and through all US sessi
   A pending US market entry may replay only within 120 seconds, using the same client
   ID and body after risk, time, US-fill and position checks. It needs no option quote;
   a recent underlying-anchor check may still apply.
+  Deribit buy recovery also rechecks warmup, gaps, freshness, IV, delta and index;
+  momentum replays require the aligned signal to remain valid.
   Older unresolved orders fail closed and require operator reconciliation; do not delete
   state or start another runner to bypass uncertainty. Partial closes retain exit metadata.
 - JSON cycle logs include UTC time, NYSE state, equity, drawdown, option positions,
