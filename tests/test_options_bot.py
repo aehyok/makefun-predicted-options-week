@@ -735,10 +735,10 @@ class DeribitRiskTests(StateCase):
                     self.assertEqual(len(runner.posts), 1)
                     self.assertEqual(runner.posts[0]["side"], "sell")
 
-    def test_trailing_arms_at_eight_percent_and_exits_at_three_point_pullback(self):
-        for peak, bid, expected in ((0.0799, 104.99, False), (0.08, 105.01, False),
-                                    (0.08, 105, True), (0.15, 112.01, False),
-                                    (0.15, 112, True)):
+    def test_trailing_arms_at_fifteen_percent_and_exits_at_five_point_pullback(self):
+        for peak, bid, expected in ((0.08, 105, False), (0.1499, 109.99, False),
+                                    (0.15, 110.01, False), (0.15, 110, True),
+                                    (0.20, 115.01, False), (0.20, 115, True)):
             with self.subTest(peak=peak, bid=bid):
                 self.state.data.pop("pending", None)
                 runner = self.runner()
@@ -765,7 +765,7 @@ class DeribitRiskTests(StateCase):
     def test_peak_survives_restart_and_partial_close_then_trails(self):
         runner = self.runner()
         runner.positions = [self.position()]
-        runner.market.quotes[BTC] = quote(bid=110, ask=111)
+        runner.market.quotes[BTC] = quote(bid=115, ask=116)
         self.state.data["entries"][BTC] = {"purpose": "momentum", "time": NOW.timestamp() - 100}
         runner.cycle()
         self.assertEqual(runner.posts, [])
@@ -777,9 +777,9 @@ class DeribitRiskTests(StateCase):
         self.addCleanup(reloaded.close)
         restarted = Harness(reloaded)
         restarted.positions = [self.position(qty="0.8")]
-        restarted.market.quotes[BTC] = quote(bid=107, ask=108)
+        restarted.market.quotes[BTC] = quote(bid=110, ask=111)
         restarted.cycle()
-        self.assertAlmostEqual(reloaded.data["entries"][BTC]["peak_pnl"], 0.10)
+        self.assertAlmostEqual(reloaded.data["entries"][BTC]["peak_pnl"], 0.15)
         self.assertEqual(float(restarted.posts[0]["qty"]), 0.8)
 
     def test_partial_buy_peak_survives_filled_or_cancelled_terminal_readback(self):
@@ -792,15 +792,15 @@ class DeribitRiskTests(StateCase):
                 runner = self.runner()
                 self.assertTrue(runner.submit(bot.contract(BTC), "buy", 1, quote(), NOW, "momentum"))
                 runner.orders[0].update(status="accepted", filled_qty="0.5")
-                runner.positions = [self.position(qty="0.5", mark="110")]
+                runner.positions = [self.position(qty="0.5", mark="115")]
                 runner.cycle()
-                self.assertAlmostEqual(self.state.data["entries"][BTC]["peak_pnl"], 0.10)
+                self.assertAlmostEqual(self.state.data["entries"][BTC]["peak_pnl"], 0.15)
                 runner.orders[0].update(status=terminal, filled_qty="0.5")
                 runner.clock = lambda: NOW + timedelta(seconds=60)
-                runner.market.quotes[BTC] = quote(now=runner.clock(), bid=107, ask=108)
-                runner.positions[0]["mark_price"] = "107"
+                runner.market.quotes[BTC] = quote(now=runner.clock(), bid=110, ask=111)
+                runner.positions[0]["mark_price"] = "110"
                 runner.cycle()
-                self.assertAlmostEqual(self.state.data["entries"][BTC]["peak_pnl"], 0.10)
+                self.assertAlmostEqual(self.state.data["entries"][BTC]["peak_pnl"], 0.15)
                 self.assertEqual(len(runner.posts), 2)
                 self.assertEqual((runner.posts[-1]["symbol"], runner.posts[-1]["side"]), (BTC, "sell"))
 
@@ -822,9 +822,9 @@ class DeribitRiskTests(StateCase):
     def test_invalid_cost_does_not_update_peak_or_trigger_false_trailing_exit(self):
         runner = self.runner()
         runner.positions = [self.position(cost="0")]
-        self.state.data["entries"][BTC] = {"purpose": "momentum", "time": NOW.timestamp(), "peak_pnl": 0.1}
+        self.state.data["entries"][BTC] = {"purpose": "momentum", "time": NOW.timestamp(), "peak_pnl": 0.15}
         runner.cycle()
-        self.assertEqual(self.state.data["entries"][BTC]["peak_pnl"], 0.1)
+        self.assertEqual(self.state.data["entries"][BTC]["peak_pnl"], 0.15)
         self.assertEqual(runner.posts, [])
 
     def test_risk_exit_accepts_ten_percent_spread_and_falls_back_on_feed_failure(self):

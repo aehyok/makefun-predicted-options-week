@@ -189,8 +189,8 @@ the deadline. Keep the runner online before that cutoff and through all US sessi
   caps also scale down by half. At 2%, latch a persistent pause and flatten. The
   last race hour is exit-only. These are polled exits, not guaranteed fills or loss limits.
 - Deribit premium exits: TP >= +22%, SL <= −10%, or 12-hour maximum hold
-  (`age >= 43200`). A trailing profit lock arms at `peak_pnl >= 0.08` and exits at
-  `pnl <= peak_pnl - 0.03`: a three-percentage-point pullback in premium return.
+  (`age >= 43200`). A trailing profit lock arms at `peak_pnl >= 0.15` and exits at
+  `pnl <= peak_pnl - 0.05`: a five-percentage-point pullback in premium return.
   Persist `entries[symbol].peak_pnl` each cycle when mark/cost is valid, including
   while orders are pending. Use fresh bids with spread <= 10% for Deribit risk P&L,
   otherwise venue marks; feed loss does not prevent required market closes. Peaks

@@ -1077,7 +1077,7 @@ class Bot:
             reduce_qty = 0
             if c.multiplier == 1:
                 peak_pnl = number(entry.get("peak_pnl"))
-                trailing = peak_pnl >= 0.08 - 1e-12 and pnl <= peak_pnl - 0.03 + 1e-12
+                trailing = peak_pnl >= 0.15 - 1e-12 and pnl <= peak_pnl - 0.05 + 1e-12
                 premium_exit = (valid_pnl and (pnl >= 0.22 - 1e-12 or pnl <= -0.10 + 1e-12 or
                                               trailing)) or age >= 43200
             else:

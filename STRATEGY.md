@@ -55,8 +55,8 @@ repeatable risk rather than chasing raw P&L; a positive MPPM score is not guaran
   are cancelled after 120 seconds and reconciled. The US underlying-anchor fallback
   is a day market buy, without a guaranteed execution-price bound. Closes are
   position-reducing day market orders. Deribit premium exits are TP >= +22%,
-  SL <= −10%, or a trailing lock: arm at `peak_pnl >= 0.08`, close when
-  `pnl <= peak_pnl - 0.03` (three percentage points of premium return, not 3% of
+  SL <= −10%, or a trailing lock: arm at `peak_pnl >= 0.15`, close when
+  `pnl <= peak_pnl - 0.05` (five percentage points of premium return, not 5% of
   the peak). Maximum hold is 43200 seconds (12 hours); probes also retain their
   earlier 300-second exit. Persist `entries[symbol].peak_pnl` on each cycle with
   valid mark/cost, retaining peaks through restarts and partial closes. Use a fresh
