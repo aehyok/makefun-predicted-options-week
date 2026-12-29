@@ -44,7 +44,7 @@ MAX_SPREAD = 0.045
 DERIBIT_ENTRY_MAX_SPREAD = 0.025
 DERIBIT_MAX_POSITIONS = 2
 DERIBIT_MAX_GROSS = 0.02
-DERIBIT_ENTRY_FRACTION = 0.005
+DERIBIT_ENTRY_FRACTION = 0.007
 DERIBIT_COOLDOWN_SECONDS = 3600
 
 
@@ -193,6 +193,21 @@ def signal(history, q, c, now):
     full = prices[-1] / prices[0] - 1
     return 1 if ((c.kind == "C" and fast > 0.0040 and slow > 0.0020 and full > 0.0040) or
                  (c.kind == "P" and fast < -0.0040 and slow < -0.0020 and full < -0.0040)) else 0
+
+
+def breakout_signal(closes, q, c, now, maximum=DERIBIT_ENTRY_MAX_SPREAD):
+    """12-hour completed-bar breakout with a 6h/24h underlying trend filter."""
+    if (len(closes) < 289 or not q.usable(now, maximum) or q.index <= 0 or q.iv <= 0
+            or not 0.25 <= abs(q.delta) <= 0.75):
+        return 0
+    window = closes[-145:-1]
+    px = closes[-1]
+    hi, lo = max(window), min(window)
+    e72 = ema(closes[-300:], 72)
+    e288 = ema(closes[-300:], 288)
+    trend = e72 / e288 - 1
+    return 1 if ((c.kind == "C" and px > hi and trend > 0.005) or
+                 (c.kind == "P" and px < lo and trend < -0.005)) else 0
 
 
 def floor_step(qty, step):
@@ -434,6 +449,7 @@ class Market:
         self.config = config
         self.last_ticker = 0.0
         self.anchor_cache = {}
+        self.candle_cache = {}
 
     def anchor(self, underlying):
         cached = self.anchor_cache.get(underlying)
@@ -456,6 +472,27 @@ class Market:
         self.last_ticker = time.monotonic()
         doc = request(self.config.deribit + "/ticker?" + urlencode({"instrument_name": symbol}))
         return parse_quote(doc["result"], now, True)
+
+    def candles(self, underlying, now):
+        cached = self.candle_cache.get(underlying)
+        if cached and 0 <= now.timestamp() - cached[0] < 240:
+            return cached[1]
+        start_ms = int((now.timestamp() - 320 * 300) * 1000)
+        end_ms = int(now.timestamp() * 1000)
+        doc = request(self.config.deribit + "/get_tradingview_chart_data?" + urlencode({
+            "instrument_name": underlying + "_USDC-PERPETUAL",
+            "start_timestamp": start_ms, "end_timestamp": end_ms, "resolution": 5}))
+        result = doc.get("result")
+        if not isinstance(result, dict) or result.get("status") != "ok":
+            raise TransportError()
+        raw_closes = result.get("close", [])
+        if not isinstance(raw_closes, list):
+            raise TransportError()
+        closes = [value for item in raw_closes if (value := number(item)) > 0]
+        if not closes:
+            raise TransportError()
+        self.candle_cache[underlying] = (now.timestamp(), closes)
+        return closes
 
     def universe(self, now):
         if self.config.symbols:
@@ -1077,9 +1114,9 @@ class Bot:
             reduce_qty = 0
             if c.multiplier == 1:
                 peak_pnl = number(entry.get("peak_pnl"))
-                trailing = peak_pnl >= 0.15 - 1e-12 and pnl <= peak_pnl - 0.05 + 1e-12
-                premium_exit = (valid_pnl and (pnl >= 0.22 - 1e-12 or pnl <= -0.10 + 1e-12 or
-                                              trailing)) or age >= 43200
+                trailing = peak_pnl >= 0.20 - 1e-12 and pnl <= peak_pnl - 0.07 + 1e-12
+                premium_exit = (valid_pnl and (pnl >= 0.40 - 1e-12 or pnl <= -0.14 + 1e-12 or
+                                              trailing)) or age >= 86400
             else:
                 premium_exit = pnl >= 0.18 or pnl <= -0.12
             if flatten or premium_exit or timed_exit or overnight or symbol == worst:
@@ -1124,8 +1161,7 @@ class Bot:
             except TransportError:
                 continue
             now = self.clock()
-            if (not q.usable(now, DERIBIT_ENTRY_MAX_SPREAD) or q.index <= 0 or q.iv <= 0
-                    or not 0.25 <= abs(q.delta) <= 0.75):
+            if q.index <= 0 or q.iv <= 0:
                 continue
             history = data["history"].setdefault(c.symbol, [])
             if history and now.timestamp() - history[-1][0] > 300:
@@ -1133,10 +1169,18 @@ class Bot:
             if not history or now.timestamp() - history[-1][0] >= 45:
                 history.append([now.timestamp(), q.mid, q.index, q.iv])
                 history[:] = history[-64:]
+            if (not q.usable(now, DERIBIT_ENTRY_MAX_SPREAD) or
+                    not 0.25 <= abs(q.delta) <= 0.75):
+                continue
             if (not deribit_slot_available(c, [pc for pc, _, _ in held.values()]) or
                     not self.deribit_cooldown_ready(c, now)):
                 continue
-            action = signal(history, q, c, now)
+            try:
+                closes = self.market.candles(c.underlying, now)
+            except TransportError:
+                closes = None
+            action = (breakout_signal(closes, q, c, now) if closes is not None and len(closes) >= 289
+                      else signal(history, q, c, now))
             stable_iv = signal_ready(history, q, now)
             # Preserve five equity points for the mandatory one-contract US leg.
             reserved_gross = premium_gross + (equity * 0.05 if not us_fills else 0)

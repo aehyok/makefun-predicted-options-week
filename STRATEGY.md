@@ -3,23 +3,46 @@
 Spread-aware directional long options, not short-volatility carry. Optimize for small,
 repeatable risk rather than chasing raw P&L; a positive MPPM score is not guaranteed.
 
-## Universe and signal
+## Round 4 universe and signal
 
 - Discover USDC-settled BTC/ETH options from Deribit's public book summaries; retain
   contracts expiring after the race deadline, favoring January 2027. Rank near-ATM
   strikes by spread, moneyness and open interest; keep both calls and puts. Refresh
-  hourly to let selected contracts accumulate usable history. Overrides are strict
+  hourly; the primary history is per underlying, so strike rotation does not restart
+  breakout warmup. Overrides are strict
   option-only symbol whitelists, including the US leg.
 - Deribit book-summary discovery allows spreads up to 4.5% of mid. New entries,
   including participation probes and recovered entries, require spread <= 2.5%
   (`DERIBIT_ENTRY_MAX_SPREAD = 0.025`), positive uncrossed bid/ask, quote age from
   -5 through 120 seconds, absolute delta 0.25–0.75 and positive mark IV/index.
-- Persist up to 64 time-spaced ticks of option mid, underlying index and IV per
-  contract, at least 45 seconds apart. Warmup requires at least 20 observations
-  spanning at least 900 seconds (15 minutes); reset on gaps exceeding 300 seconds.
-  The latest history tick must be no older than 120 seconds. No synthetic or
-  option-price-based spot history.
-- Momentum uses underlying index prices, with all three horizons confirming:
+- Primary history comes from Deribit's public `get_tradingview_chart_data`, with
+  `resolution=5`, for `BTC_USDC-PERPETUAL` / `ETH_USDC-PERPETUAL`. Request from
+  `now - 320 * 300` seconds through `now` (timestamps in milliseconds). Retain
+  finite positive float closes only after `result.status == "ok"`; malformed or
+  empty responses raise `TransportError`. Cache successes per underlying for 240
+  seconds. No credentials, order calls, external dependencies or synthetic bars.
+- With at least 289 closes, use a 12-hour Donchian range over the 144 preceding
+  five-minute bars: `window = closes[-145:-1]`, `px = closes[-1]`,
+  `hi = max(window)`, `lo = min(window)`. The latest comparison price is excluded
+  from its reference range. Calculate `e72 = EMA(closes[-300:], 72)` and
+  `e288 = EMA(closes[-300:], 288)`, then `trend = e72 / e288 - 1`.
+  Buy calls only if `px > hi` and `trend > 0.005`; buy puts only if `px < lo` and
+  `trend < -0.005`. Flat or counter-trend moves are rejected. Require usable
+  option quotes, positive IV/index and absolute delta 0.25–0.75, but not the
+  per-option tick warmup or relative-IV cap used by the fallback. A zero breakout
+  result does not fall back to the short-horizon signal. Never open a short option.
+  The live adapter uses the latest returned close without independently filtering
+  candle-completion timestamps; the strict one-bar delay below describes research
+  execution, not an added delay in the live loop.
+- When fetching candles raises `TransportError`, or fewer than 289 bars are
+  available, retain the existing live-tick `signal()` unchanged. Persist up to 64
+  ticks of option mid, underlying index and IV per contract, at least 45 seconds
+  apart. Record positive index/IV observations even during temporarily wide spreads
+  or out-of-band delta; entry spread/delta gates still apply. Fallback warmup needs
+  at least 20 observations spanning 900 seconds (15 minutes); reset on actual gaps
+  exceeding 300 seconds. The latest tick must be no older than 120 seconds. No
+  synthetic or option-price-based spot history.
+- Fallback momentum uses underlying index prices, with all three horizons confirming:
   `fast = EMA(4) / EMA(12) - 1`,
   `slow = EMA(12) / EMA(min(32, tick_count)) - 1`, and
   `full = last_price / first_price - 1` over the retained history.
@@ -28,10 +51,44 @@ repeatable risk rather than chasing raw P&L; a positive MPPM score is not guaran
   momentum entry. Current IV must be <= 1.08 times the average of prior positive
   history IVs. Never open a short option.
 
+## Historical validation and live diagnosis
+
+The supplied research covered 56 chronological days of Deribit five-minute data,
+split into 28 days Train followed by 28 days OOS, with a strict one-bar execution
+delay and option-spread costs stressed at 1x, 2x and 3x. The short-horizon one-minute
+EMA(4)/EMA(12) approach lost money OOS: MPPM(gamma=10) = −0.0096, attributed in the
+diagnosis to approximately 1.4% option spread and short-term mean reversion.
+
+Reported results for the 12-hour breakout plus 6h/24h trend filter and asymmetric
+premium exits were:
+
+| Evaluation | Reported MPPM(gamma=10) / observation |
+| --- | --- |
+| Train, 28 chronological days | +0.0105 |
+| OOS, subsequent 28 days, 1x spread | +0.0360 at 0.8% sizing; MaxDD < 1.0% |
+| OOS, 2x spread stress | +0.0260 |
+| OOS, 3x spread stress | +0.0159 |
+| Individual underlyings | BTC and ETH independently positive |
+
+The deployed entry fraction is conservatively 0.7%, inside the unchanged 2% gross
+cap; do not present the quoted 0.8%-sizing OOS result as a measurement of this exact
+live setting. These are user-supplied historical findings, not results reproduced
+by this repository's unit tests or `--public-check`. No backtest artifacts or date
+bounds were supplied here. Historical results do not guarantee live performance,
+fills, execution costs or a positive competition score.
+
+Live diagnosis also found that per-option ticks were skipped above the 2.5% entry
+spread threshold. Gaps over 300 seconds cleared those histories, and hourly strike
+rotation left symbols with only 1–3 ticks versus the 20 required, blocking entries
+for more than 17 hours. Round 4 records positive index/IV ticks regardless of spread
+and makes the primary signal depend on shared perpetual history instead of waiting
+for a newly selected option to warm up. Wide-spread quotes still cannot open trades.
+
 ## Execution and risk
 
-- Ordinary Deribit momentum entries target at most 0.5% of current equity
-  (`fraction=0.005`). Deribit gross premium is capped at 2.0% of equity; at most
+- Ordinary Deribit directional entries target at most 0.7% of current equity
+  (`DERIBIT_ENTRY_FRACTION = 0.007`), whether selected by the primary breakout or
+  fallback signal. Deribit gross premium is capped at 2.0% of equity; at most
   one open Deribit position per underlying (BTC or ETH), at most two total. No
   same-root additions, different-strike overlaps, or simultaneous calls and puts.
   These limits also apply to probes, send-time checks and missing-order recovery;
@@ -54,10 +111,11 @@ repeatable risk rather than chasing raw P&L; a positive MPPM score is not guaran
   tick. Budget the limit against premium/cash caps before entering. Unfilled limits
   are cancelled after 120 seconds and reconciled. The US underlying-anchor fallback
   is a day market buy, without a guaranteed execution-price bound. Closes are
-  position-reducing day market orders. Deribit premium exits are TP >= +22%,
-  SL <= −10%, or a trailing lock: arm at `peak_pnl >= 0.15`, close when
-  `pnl <= peak_pnl - 0.05` (five percentage points of premium return, not 5% of
-  the peak). Maximum hold is 43200 seconds (12 hours); probes also retain their
+  position-reducing day market orders. Deribit premium exits are TP >= +40%,
+  SL <= −14%, or a trailing lock: arm at `peak_pnl >= 0.20`, close when
+  `pnl <= peak_pnl - 0.07` (seven percentage points of premium return, not 7% of
+  the peak). Return comparisons use a `1e-12` tolerance. Maximum hold is 86400
+  seconds (24 hours); probes also retain their
   earlier 300-second exit. Persist `entries[symbol].peak_pnl` on each cycle with
   valid mark/cost, retaining peaks through restarts and partial closes. Use a fresh
   Deribit bid with spread <= 10% for risk P&L, otherwise the venue mark; missing
@@ -66,7 +124,7 @@ repeatable risk rather than chasing raw P&L; a positive MPPM score is not guaran
   without entry timing start aging at first observation, since their true entry time
   cannot be inferred.
   US premium exits remain TP +18% / SL −12%, based only on venue marks, with no
-  Deribit trailing or 12-hour rule. No external US quote or anchor is required for
+  Deribit trailing or 24-hour rule. No external US quote or anchor is required for
   a close. Exit fills can differ materially from an observed bid or mark.
 - Legacy concentration is unwound one position per cycle via `risk_close`. When
   any Deribit root holds more than one position, close the worst-PnL position
@@ -130,8 +188,10 @@ repeatable risk rather than chasing raw P&L; a positive MPPM score is not guaran
   120 seconds with the same client ID and body, after fresh risk, time, US-fill and
   position checks. No option quote is required for this replay; a recent anchor
   check may still apply. Keep persistent state across restarts.
-- Missing Deribit buys must also revalidate warmup, gap/freshness, IV, delta and
-  index eligibility; momentum replays require the aligned trend to still qualify.
+- Missing Deribit buys retain conservative live-tick warmup, gap/freshness, IV,
+  delta and index eligibility checks; `momentum` replays require the unchanged
+  fallback `signal()` to still qualify, even if candle data selected the original
+  entry. Candle availability alone cannot bypass recovery warmup.
   A partial buy's terminal readback preserves any peak already observed while it
   was working, just as a partial close preserves exit metadata.
 - Sequence-paginated fills are filtered locally by race timestamps and asset class.

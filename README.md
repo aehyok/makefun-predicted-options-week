@@ -5,8 +5,10 @@
 # Theta Meridian Options
 
 A Python 3.13, standard-library-only, long-options bot for `predicted-options-all-week-01`.
-Aligned multi-horizon BTC/ETH momentum selects calls or puts; tight spreads, stable
-IV and small premium budgets control entries. This is not an option-writing/theta-harvesting strategy.
+Round 4 selects BTC/ETH calls or puts using a 12-hour Donchian breakout with a
+6h/24h EMA trend filter on Deribit 5-minute perpetual closes, falling back to the
+existing live-tick signal if candles are unavailable or insufficient. Tight spreads
+and small premium budgets control entries. This is not an option-writing/theta-harvesting strategy.
 See [STRATEGY.md](STRATEGY.md) for the trading rules.
 
 ## Two separate entrypoints
@@ -33,7 +35,9 @@ python3 python/main.py --public-check
 
 `--public-check` reads Deribit public data only, does not read `CT_API_KEY`, and cannot
 place orders. It prints selected contracts, quotes, IV, delta and warmup signal state.
-Real signals warm up from live ticks; a fresh process does not fabricate historical signals.
+This probe still displays the live-tick fallback's warmup state; it does not evaluate
+the candle breakout. Live cycles fetch real perpetual candles and can evaluate the
+primary signal without waiting for per-option tick warmup. No history is fabricated.
 
 For live operation, supply `CT_API_KEY` through your private environment or process
 supervisor, review the US quote and underlying-anchor paths and their risks below, then:
@@ -49,12 +53,40 @@ Use the submitted commit's exact eight lowercase hex characters; never point at 
 commit merely to bypass validation. If `RACE_COMMIT8` is absent, the runner resolves git
 itself. No key is needed for tests, the sandbox, or `--public-check`. Never commit keys.
 
-## Deribit signal and concentration limits
+## Round 4 Deribit signal and concentration limits
 
-Momentum entries require at least 20 live ticks spanning 900 seconds (15 minutes).
+### Primary: 12-hour breakout with 6h/24h trend
+
+Read approximately 320 five-minute closes from Deribit's public
+`get_tradingview_chart_data` endpoint for `BTC_USDC-PERPETUAL` or
+`ETH_USDC-PERPETUAL`, with `resolution=5`. Validate `status == "ok"` and retain only
+finite positive float closes. Cache successful responses per underlying for 240
+seconds, independent of option strike rotation. Malformed or empty responses raise
+`TransportError`; failures and histories shorter than 289 bars use the fallback below.
+
+With at least 289 closes, `px = closes[-1]`. The Donchian reference range uses only
+the preceding 144 bars (12 hours), `window = closes[-145:-1]`, excluding `px`.
+Compute `trend = EMA(closes[-300:], 72) / EMA(closes[-300:], 288) - 1`:
+
+- Buy a call only if `px > max(window)` and `trend > 0.005`.
+- Buy a put only if `px < min(window)` and `trend < -0.005`.
+
+Flat, counter-trend and non-breakout observations do not qualify. A zero primary
+signal does not trigger the fallback. Require usable option quotes, positive index
+and IV, and absolute delta in [0.25, 0.75]; the breakout does not require per-option
+tick warmup or the fallback's relative-IV cap. The latest returned close is the
+comparison price; the live adapter does not independently check candle completion
+timestamps. The strict one-bar execution delay described below belongs to the backtest.
+
+### Fallback: existing live-tick signal
+
+If candles are unavailable or fewer than 289 bars are returned, use `signal()`
+unchanged. It requires at least 20 live ticks spanning 900 seconds (15 minutes).
 Keep up to 64 ticks, at least 45 seconds apart, and rewarm after a gap over 300
-seconds. The latest history tick must be within 120 seconds. With underlying index
-prices (not option mids), compute:
+seconds. Record ticks whenever index and IV are positive, including when the option
+spread is temporarily too wide or delta is outside the entry band; these observations
+do not authorize entries. The latest history tick must be within 120 seconds.
+With underlying index prices (not option mids), compute:
 
 - `fast = EMA(4) / EMA(12) - 1`
 - `slow = EMA(12) / EMA(min(32, tick_count)) - 1`
@@ -72,7 +104,8 @@ contracts with spreads up to 4.5%; the tighter entry check always applies.
 
 Hold at most one Deribit position per underlying (BTC or ETH), at most two total.
 No same-root additions or simultaneous calls/puts, regardless of strike or expiry.
-Ordinary momentum entries budget at most 0.5% of equity; Deribit gross premium is
+Ordinary directional entries budget at most 0.7% of equity
+(`DERIBIT_ENTRY_FRACTION = 0.007`); Deribit gross premium is
 capped at 2.0% of equity, independently of the 15% overall option cap and the 5% US
 equity reserve. US positions do not consume Deribit slots or its premium cap.
 
@@ -83,6 +116,17 @@ orders), refresh it on confirmed fills or observed flatness, and retain it acros
 restarts. Eligible identical-order recovery can reuse its own timer but cannot
 bypass a later action's cooldown. Fresh position, premium, equity and cash checks
 at send/recovery time enforce the caps even outside candidate selection.
+
+### Historical validation and limits
+
+The supplied Round 4 research used 56 chronological days of Deribit 5-minute data:
+28 days Train, then 28 days out-of-sample (OOS), with a strict one-bar execution
+delay and 1x/2x/3x option-spread stress. Reported MPPM(gamma=10) was +0.0105 Train,
++0.0360 OOS at 0.8% sizing (MaxDD < 1.0%), +0.0260 at 2x spread and +0.0159 at
+3x spread; BTC and ETH were independently positive. Live sizing is the more
+conservative 0.7%, not the 0.8% setting quoted for that OOS result. These are
+user-supplied historical findings, not a backtest rerun by the unit tests or public
+probe, and do not guarantee future returns. See [STRATEGY.md](STRATEGY.md) for context.
 
 ## US option leg and NYSE-grid eligibility
 
@@ -177,7 +221,7 @@ the deadline. Keep the runner online before that cutoff and through all US sessi
 - Deribit and quoted US entries use **limit** orders at the ask rounded down to the
   instrument tick; they are not guaranteed to fill. The US underlying-anchor fallback
   instead uses the one-contract **market** entry described above, whose premium is not
-  bounded by its estimate. Normal Deribit targets are 0.5% of equity with a 2.0%
+  bounded by its estimate. Normal Deribit targets are 0.7% of equity with a 2.0%
   Deribit-only gross premium cap; retain 5% per-symbol and 15% overall gross caps.
   Size from the ask before tick rounding. Existing holdings count at the larger of
   cost and mark for new-entry budgeting and the Deribit premium cap. Cash keeps a
@@ -188,9 +232,10 @@ the deadline. Keep the runner online before that cutoff and through all US sessi
   while the drawdown persists; the 2% Deribit / 5% per-symbol / 15% overall reduction
   caps also scale down by half. At 2%, latch a persistent pause and flatten. The
   last race hour is exit-only. These are polled exits, not guaranteed fills or loss limits.
-- Deribit premium exits: TP >= +22%, SL <= −10%, or 12-hour maximum hold
-  (`age >= 43200`). A trailing profit lock arms at `peak_pnl >= 0.15` and exits at
-  `pnl <= peak_pnl - 0.05`: a five-percentage-point pullback in premium return.
+- Deribit premium exits: TP >= +40%, SL <= −14%, or 24-hour maximum hold
+  (`age >= 86400`). A trailing profit lock arms at `peak_pnl >= 0.20` and exits at
+  `pnl <= peak_pnl - 0.07`: a seven-percentage-point pullback in premium return,
+  not a 7% relative drop from the peak. Return comparisons use a `1e-12` tolerance.
   Persist `entries[symbol].peak_pnl` each cycle when mark/cost is valid, including
   while orders are pending. Use fresh bids with spread <= 10% for Deribit risk P&L,
   otherwise venue marks; feed loss does not prevent required market closes. Peaks
@@ -199,7 +244,7 @@ the deadline. Keep the runner online before that cutoff and through all US sessi
   Unknown legacy entry times start at first observation rather than inventing
   historical timestamps. US premium exits remain
   +18% TP / −12% SL with venue marks, 300-second timed close and 15:40 NY overnight
-  close; no Deribit trailing/12-hour rule is applied to US holdings.
+  close; no Deribit trailing/24-hour rule is applied to US holdings.
 - Unwind legacy concentration one worst-PnL excess Deribit position per cycle via
   `risk_close`, selecting from roots with more than one holding (or all Deribit
   holdings for a total-count-only breach). Repeat until one per root and at most
@@ -217,8 +262,10 @@ the deadline. Keep the runner online before that cutoff and through all US sessi
   A pending US market entry may replay only within 120 seconds, using the same client
   ID and body after risk, time, US-fill and position checks. It needs no option quote;
   a recent underlying-anchor check may still apply.
-  Deribit buy recovery also rechecks warmup, gaps, freshness, IV, delta and index;
-  momentum replays require the aligned signal to remain valid.
+  Deribit buy recovery retains the conservative live-tick checks for warmup, gaps,
+  freshness, IV, delta and index; `momentum` replays require the fallback `signal()`
+  to remain valid even if the original candidate used candles. A candle-only entry
+  without tick warmup therefore cannot bypass the existing recovery checks.
   Older unresolved orders fail closed and require operator reconciliation; do not delete
   state or start another runner to bypass uncertainty. Partial closes retain exit metadata.
 - JSON cycle logs include UTC time, NYSE state, equity, drawdown, option positions,

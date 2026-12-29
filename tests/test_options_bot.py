@@ -32,6 +32,10 @@ def trend_history(direction=1, count=32, interval: float = 60, rate=0.002):
              50000 * (1 + direction * rate) ** i, 60] for i in range(count)]
 
 
+def trend_closes(direction=1, count=320):
+    return [50000 * (1 + direction * 0.001) ** i for i in range(count)]
+
+
 class FakeMarket:
     def __init__(self):
         self.quotes = {BTC: quote(), ETH: quote(index=1600, delta=-0.5),
@@ -40,6 +44,9 @@ class FakeMarket:
 
     def ticker(self, symbol, now):
         return self.quotes[symbol]
+
+    def candles(self, underlying, now):
+        raise bot.TransportError()  # Legacy fixtures exercise the live-tick fallback.
 
     def us_quote(self, symbol, now):
         return self.quotes.get(symbol)
@@ -217,6 +224,148 @@ class MarketTests(unittest.TestCase):
                 bot.Config.env()
 
 
+class CandleTests(unittest.TestCase):
+    def setUp(self):
+        self.market = bot.Market(bot.Config(deribit="https://deribit.invalid/api/v2/public"))
+        network = patch.object(bot, "build_opener", side_effect=AssertionError("offline tests only"))
+        network.start()
+        self.addCleanup(network.stop)
+
+    def test_public_url_and_finite_positive_float_closes(self):
+        doc = {"result": {"status": "ok", "close": ["50000", 50001, 0, -1, None,
+                                                     "bad", "nan", math.inf, -math.inf]}}
+        with patch.object(bot, "request", return_value=doc) as request:
+            closes = self.market.candles("BTC", NOW)
+        self.assertEqual(closes, [50000.0, 50001.0])
+        self.assertTrue(all(isinstance(value, float) and math.isfinite(value) for value in closes))
+        url = urlsplit(request.call_args.args[0])
+        self.assertEqual((url.scheme, url.netloc, url.path),
+                         ("https", "deribit.invalid", "/api/v2/public/get_tradingview_chart_data"))
+        self.assertEqual(parse_qs(url.query), {
+            "instrument_name": ["BTC_USDC-PERPETUAL"], "resolution": ["5"],
+            "start_timestamp": [str(int((NOW.timestamp() - 320 * 300) * 1000))],
+            "end_timestamp": [str(int(NOW.timestamp() * 1000))]})
+        request.assert_called_once_with(request.call_args.args[0])
+        self.assertEqual(self.market.candle_cache["BTC"], (NOW.timestamp(), closes))
+
+    def test_cache_is_per_underlying_and_expires_at_240_seconds(self):
+        docs = [{"result": {"status": "ok", "close": values}}
+                for values in ([50000], [1600], [50001])]
+        with patch.object(bot, "request", side_effect=docs) as request:
+            btc = self.market.candles("BTC", NOW)
+            self.assertIs(self.market.candles("BTC", NOW + timedelta(seconds=239.999)), btc)
+            self.assertEqual(request.call_count, 1)
+            self.assertEqual(self.market.candles("ETH", NOW + timedelta(seconds=120)), [1600.0])
+            self.assertEqual(request.call_count, 2)
+            self.assertEqual(self.market.candles("BTC", NOW + timedelta(seconds=240)), [50001.0])
+            self.assertEqual(request.call_count, 3)
+            self.assertEqual(self.market.candles("ETH", NOW + timedelta(seconds=359)), [1600.0])
+            self.assertEqual(request.call_count, 3)
+        self.assertEqual(parse_qs(urlsplit(request.call_args_list[1].args[0]).query)["instrument_name"],
+                         ["ETH_USDC-PERPETUAL"])
+        refreshed = parse_qs(urlsplit(request.call_args_list[2].args[0]).query)
+        self.assertEqual(refreshed["end_timestamp"], [str(int((NOW.timestamp() + 240) * 1000))])
+
+    def test_malformed_and_empty_responses_raise_transport_error(self):
+        for doc in ({}, {"result": None}, {"result": []}, {"result": "ok"},
+                    {"result": {"close": [1]}}, {"result": {"status": "no_data", "close": [1]}},
+                    {"result": {"status": "ok"}},
+                    *({"result": {"status": "ok", "close": values}} for values in
+                      ([], None, "50000", {}, [0, -1, "nan", "inf", None, "bad"]))):
+            with self.subTest(doc=doc), patch.object(bot, "request", return_value=doc):
+                with self.assertRaises(bot.TransportError):
+                    self.market.candles("BTC", NOW)
+                self.assertNotIn("BTC", self.market.candle_cache)
+
+    def test_transport_failure_does_not_cache_or_serve_expired_data(self):
+        with patch.object(bot, "request", return_value={"result": {"status": "ok", "close": [50000]}}):
+            self.market.candles("BTC", NOW)
+        with patch.object(bot, "request", side_effect=bot.TransportError(503)) as request:
+            for seconds in (240, 241):
+                with self.assertRaises(bot.TransportError) as error:
+                    self.market.candles("BTC", NOW + timedelta(seconds=seconds))
+                self.assertEqual(error.exception.status, 503)
+            self.assertEqual(request.call_count, 2)
+        self.assertEqual(self.market.candle_cache["BTC"][0], NOW.timestamp())
+
+
+class BreakoutSignalTests(unittest.TestCase):
+    def test_call_and_put_breakouts_and_opposite_kind_rejection(self):
+        for direction, symbol, opposite in ((1, BTC, BTC_PUT), (-1, BTC_PUT, BTC)):
+            with self.subTest(direction=direction):
+                closes = trend_closes(direction)
+                q = quote(delta=direction * 0.5)
+                original = closes[:]
+                self.assertEqual(bot.breakout_signal(closes, q, bot.contract(symbol), NOW), 1)
+                self.assertEqual(bot.breakout_signal(closes, q, bot.contract(opposite), NOW), 0)
+                self.assertEqual(closes, original)
+
+    def test_flat_and_counter_trend_breakouts_are_rejected(self):
+        for direction, symbol in ((1, BTC), (-1, BTC_PUT)):
+            with self.subTest(direction=direction):
+                c = bot.contract(symbol)
+                self.assertEqual(bot.breakout_signal([50000.0] * 320, quote(), c, NOW), 0)
+                closes = trend_closes(-direction)
+                boundary = max(closes[-145:-1]) if direction == 1 else min(closes[-145:-1])
+                closes[-1] = boundary * (1 + direction * 0.001)
+                trend = bot.ema(closes[-300:], 72) / bot.ema(closes[-300:], 288) - 1
+                self.assertLess(direction * trend, 0)
+                self.assertEqual(bot.breakout_signal(closes, quote(), c, NOW), 0)
+
+    def test_requires_at_least_289_bars(self):
+        for count in (0, 1, 144, 288, 289, 320):
+            with self.subTest(count=count):
+                self.assertEqual(bot.breakout_signal(trend_closes(count=count), quote(),
+                                                     bot.contract(BTC), NOW), int(count >= 289))
+
+    def test_range_uses_only_144_previous_bars_and_breakout_is_strict(self):
+        for direction, symbol in ((1, BTC), (-1, BTC_PUT)):
+            closes = trend_closes(direction)
+            boundary = max(closes[-145:-1]) if direction == 1 else min(closes[-145:-1])
+            closes[-1] = boundary
+            self.assertEqual(bot.breakout_signal(closes, quote(), bot.contract(symbol), NOW), 0)
+            closes = trend_closes(direction)
+            # An extreme just outside the 12h window must not enter the range.
+            closes[-146] = closes[-1] * (2 if direction == 1 else 0.5)
+            with patch.object(bot, "ema", side_effect=[100 * (1 + direction * 0.01), 100]):
+                self.assertEqual(bot.breakout_signal(closes, quote(), bot.contract(symbol), NOW), 1)
+            closes[-145] = closes[-146]
+            with patch.object(bot, "ema", side_effect=[100 * (1 + direction * 0.01), 100]):
+                self.assertEqual(bot.breakout_signal(closes, quote(), bot.contract(symbol), NOW), 0)
+
+    def test_ema_periods_last_300_bars_and_trend_threshold(self):
+        closes = trend_closes(count=321)
+        with patch.object(bot, "ema", wraps=bot.ema) as ema:
+            self.assertEqual(bot.breakout_signal(closes, quote(), bot.contract(BTC), NOW), 1)
+            self.assertEqual([call.args for call in ema.call_args_list],
+                             [(closes[-300:], 72), (closes[-300:], 288)])
+        for direction, symbol in ((1, BTC), (-1, BTC_PUT)):
+            for trend, expected in ((0, 0), (0.0049, 0), (0.0051, 1), (-0.01, 0)):
+                with self.subTest(direction=direction, trend=trend), \
+                        patch.object(bot, "ema", side_effect=[100 * (1 + direction * trend), 100]):
+                    self.assertEqual(bot.breakout_signal(trend_closes(direction), quote(),
+                                                         bot.contract(symbol), NOW), expected)
+
+    def test_spread_delta_iv_index_and_freshness_gates(self):
+        closes, c = trend_closes(), bot.contract(BTC)
+        for bid, ask, expected in ((98.75, 101.25, 1), (98.749, 101.251, 0), (0, 101, 0)):
+            with self.subTest(bid=bid):
+                self.assertEqual(bot.breakout_signal(closes, quote(bid=bid, ask=ask), c, NOW), expected)
+        self.assertEqual(bot.breakout_signal(closes, quote(bid=97.75, ask=102.25), c, NOW,
+                                             maximum=bot.MAX_SPREAD), 1)
+        for delta, expected in ((0.249, 0), (0.25, 1), (0.75, 1), (0.751, 0),
+                                (-0.25, 1), (-0.75, 1), (-0.751, 0)):
+            with self.subTest(delta=delta):
+                self.assertEqual(bot.breakout_signal(closes, quote(delta=delta), c, NOW), expected)
+        for iv, expected in ((-1, 0), (0, 0), (60, 1), (80, 1)):
+            self.assertEqual(bot.breakout_signal(closes, quote(iv=iv), c, NOW), expected)
+        for index, expected in ((-1, 0), (0, 0), (50000, 1)):
+            self.assertEqual(bot.breakout_signal(closes, quote(index=index), c, NOW), expected)
+        for age, expected in ((-6, 0), (-5, 1), (120, 1), (121, 0)):
+            self.assertEqual(bot.breakout_signal(closes, quote(now=NOW - timedelta(seconds=age)),
+                                                 c, NOW), expected)
+
+
 class RiskTests(unittest.TestCase):
     def test_sizes_limits_and_steps(self):
         for symbol, ask in ((BTC, 3333), (ETH, 103), (US, 3)):
@@ -362,7 +511,7 @@ class ExecutionTests(StateCase):
         self.assertEqual(float(runner.posts[0]["qty"]), 5)
 
     def test_take_profit_and_stop_loss(self):
-        for bid, expected in ((122, True), (90, True), (119, False), (100, False)):
+        for bid, expected in ((140, True), (86, True), (139, False), (100, False)):
             with self.subTest(bid=bid):
                 runner = Harness(self.state)
                 self.state.data.pop("pending", None)
@@ -580,7 +729,7 @@ class DeribitRiskTests(StateCase):
         runner.cycle()
         self.assertEqual(runner.posts, [])
 
-    def test_momentum_cycle_sizes_at_half_percent_and_selects_only_one_side(self):
+    def test_momentum_cycle_sizes_at_seven_tenths_percent_and_selects_only_one_side(self):
         runner = self.runner()
         runner.market.quotes[BTC_PUT] = quote(delta=-0.5)
         self.state.data["universe"] = [BTC, BTC_PUT, ETH]
@@ -590,14 +739,97 @@ class DeribitRiskTests(StateCase):
         self.assertEqual(len(runner.posts), 1)
         body = runner.posts[0]
         self.assertEqual(self.state.data["pending"]["purpose"], "momentum")
-        self.assertEqual(float(body["qty"]), bot.floor_step(500 / 101, 0.01))
-        self.assertLessEqual(float(body["qty"]) * float(body["limit_price"]), 500)
+        self.assertEqual(bot.DERIBIT_ENTRY_FRACTION, 0.007)
+        self.assertEqual(float(body["qty"]), bot.floor_step(700 / 101, 0.01))
+        self.assertLessEqual(float(body["qty"]) * float(body["limit_price"]), 700)
         runner.reconcile(NOW)
         runner.positions = [self.position(body["symbol"], qty=body["qty"])]
         runner.cycle()
         self.assertEqual(len(runner.posts), 2)
         self.assertEqual(runner.posts[1]["symbol"], ETH)
         self.assertEqual(sum(p["symbol"].startswith("BTC_") for p in runner.posts), 1)
+
+    def test_cycle_uses_candle_breakout_without_live_tick_warmup(self):
+        runner = self.runner()
+        self.state.data["universe"] = [BTC]
+        closes = trend_closes()
+        with patch.object(runner.market, "candles", return_value=closes) as candles, \
+                patch.object(bot, "breakout_signal", wraps=bot.breakout_signal) as breakout, \
+                patch.object(bot, "signal", side_effect=AssertionError("no tick fallback")):
+            runner.cycle()
+        candles.assert_called_once_with("BTC", NOW)
+        breakout.assert_called_once_with(closes, runner.market.quotes[BTC], bot.contract(BTC), NOW)
+        self.assertEqual(len(self.state.data["history"][BTC]), 1)
+        self.assertEqual(len(runner.posts), 1)
+        self.assertEqual((runner.posts[0]["symbol"], runner.posts[0]["side"]), (BTC, "buy"))
+        self.assertEqual(float(runner.posts[0]["qty"]), bot.floor_step(700 / 101, 0.01))
+        self.assertEqual(self.state.data["pending"]["purpose"], "momentum")
+
+    def test_cycle_does_not_fall_back_when_candles_reject_breakout(self):
+        runner = self.runner()
+        self.state.data["universe"] = [BTC]
+        self.state.data["history"][BTC] = trend_history()
+        with patch.object(runner.market, "candles", return_value=[50000.0] * 320), \
+                patch.object(bot, "breakout_signal", wraps=bot.breakout_signal) as breakout, \
+                patch.object(bot, "signal", side_effect=AssertionError("no fallback on zero signal")):
+            runner.cycle()
+        breakout.assert_called_once()
+        self.assertEqual(runner.posts, [])
+
+    def test_cycle_falls_back_to_live_ticks_on_candle_transport_error(self):
+        runner = self.runner()
+        self.state.data["universe"] = [BTC]
+        self.state.data["history"][BTC] = trend_history()
+        with patch.object(runner.market, "candles", side_effect=bot.TransportError(503)) as candles, \
+                patch.object(bot, "breakout_signal", side_effect=AssertionError("no candles")), \
+                patch.object(bot, "signal", wraps=bot.signal) as signal:
+            runner.cycle()
+        candles.assert_called_once_with("BTC", NOW)
+        signal.assert_called_once_with(self.state.data["history"][BTC], runner.market.quotes[BTC],
+                                       bot.contract(BTC), NOW)
+        self.assertEqual(len(runner.posts), 1)
+        self.assertEqual(self.state.data["pending"]["purpose"], "momentum")
+
+    def test_cycle_falls_back_when_candles_have_fewer_than_289_bars(self):
+        runner = self.runner()
+        self.state.data["universe"] = [BTC]
+        self.state.data["history"][BTC] = trend_history()
+        with patch.object(runner.market, "candles", return_value=trend_closes(count=288)), \
+                patch.object(bot, "breakout_signal", side_effect=AssertionError("insufficient bars")), \
+                patch.object(bot, "signal", wraps=bot.signal) as signal:
+            runner.cycle()
+        signal.assert_called_once()
+        self.assertEqual(len(runner.posts), 1)
+
+    def test_wide_spread_records_history_without_entry_or_warmup_reset(self):
+        runner = self.runner()
+        self.state.data.update(universe=[BTC], last_micro=0)
+        self.state.data["history"][BTC] = trend_history()[:-1]
+        original = [tick[:] for tick in self.state.data["history"][BTC]]
+        with patch.object(runner.market, "candles", return_value=trend_closes()) as candles, \
+                patch.object(bot, "breakout_signal", wraps=bot.breakout_signal) as breakout, \
+                patch.object(bot, "signal", wraps=bot.signal) as signal:
+            for minutes in range(7):
+                later = NOW + timedelta(minutes=minutes)
+                runner.clock = lambda later=later: later
+                runner.market.quotes[BTC] = quote(now=later, bid=98.749, ask=101.251)
+                runner.cycle()
+                history = self.state.data["history"][BTC]
+                self.assertEqual(history[:len(original)], original)
+                self.assertEqual(len(history), len(original) + minutes + 1)
+                self.assertEqual(history[-1], [later.timestamp(), 100, 50000, 60])
+                self.assertEqual(json.loads(self.path.read_text())["history"][BTC], history)
+                self.assertEqual(runner.posts, [])
+            candles.assert_not_called()
+            breakout.assert_not_called()
+            signal.assert_not_called()
+            later = NOW + timedelta(minutes=7)
+            runner.clock = lambda: later
+            runner.market.quotes[BTC] = quote(now=later)
+            runner.cycle()
+            breakout.assert_called_once()
+        self.assertEqual(len(runner.posts), 1)
+        self.assertEqual(runner.posts[0]["side"], "buy")
 
     def test_deribit_gross_cap_uses_greater_of_mark_and_cost(self):
         runner = self.runner()
@@ -615,8 +847,8 @@ class DeribitRiskTests(StateCase):
         self.state.data["us_fill_seen"] = False
         self.assertFalse(runner.deribit_entry_allowed(bot.contract(BTC), 0.01, 100, NOW, "momentum"))
         self.state.data["us_fill_seen"] = True
-        self.assertTrue(runner.deribit_entry_allowed(bot.contract(BTC), 5, 100, NOW, "momentum"))
-        self.assertFalse(runner.deribit_entry_allowed(bot.contract(BTC), 5.01, 100, NOW, "momentum"))
+        self.assertTrue(runner.deribit_entry_allowed(bot.contract(BTC), 7, 100, NOW, "momentum"))
+        self.assertFalse(runner.deribit_entry_allowed(bot.contract(BTC), 7.01, 100, NOW, "momentum"))
         runner.positions = [self.position(US, qty="75", mark="2", cost="2")]
         self.assertFalse(runner.deribit_entry_allowed(bot.contract(BTC), 0.01, 100, NOW, "momentum"))
         runner.positions = []
@@ -719,10 +951,10 @@ class DeribitRiskTests(StateCase):
                                           quote(bid=98.749, ask=101.251), NOW, purpose))
         self.assertEqual(runner.posts, [])
 
-    def test_take_profit_stop_loss_and_twelve_hour_boundaries(self):
-        for bid, age, expected in ((121.99, 10, False), (122, 10, True),
-                                    (90.01, 10, False), (90, 10, True),
-                                    (100, 43199, False), (100, 43200, True)):
+    def test_take_profit_stop_loss_and_twenty_four_hour_boundaries(self):
+        for bid, age, expected in ((139.99, 10, False), (140, 10, True),
+                                    (86.01, 10, False), (86, 10, True),
+                                    (100, 86399, False), (100, 86400, True)):
             with self.subTest(bid=bid, age=age):
                 self.state.data.pop("pending", None)
                 runner = self.runner()
@@ -735,10 +967,10 @@ class DeribitRiskTests(StateCase):
                     self.assertEqual(len(runner.posts), 1)
                     self.assertEqual(runner.posts[0]["side"], "sell")
 
-    def test_trailing_arms_at_fifteen_percent_and_exits_at_five_point_pullback(self):
-        for peak, bid, expected in ((0.08, 105, False), (0.1499, 109.99, False),
-                                    (0.15, 110.01, False), (0.15, 110, True),
-                                    (0.20, 115.01, False), (0.20, 115, True)):
+    def test_trailing_arms_at_twenty_percent_and_exits_at_seven_point_pullback(self):
+        for peak, bid, expected in ((0.08, 105, False), (0.1999, 112.99, False),
+                                    (0.20, 113.01, False), (0.20, 113, True),
+                                    (0.30, 123.01, False), (0.30, 123, True)):
             with self.subTest(peak=peak, bid=bid):
                 self.state.data.pop("pending", None)
                 runner = self.runner()
@@ -765,7 +997,7 @@ class DeribitRiskTests(StateCase):
     def test_peak_survives_restart_and_partial_close_then_trails(self):
         runner = self.runner()
         runner.positions = [self.position()]
-        runner.market.quotes[BTC] = quote(bid=115, ask=116)
+        runner.market.quotes[BTC] = quote(bid=120, ask=121)
         self.state.data["entries"][BTC] = {"purpose": "momentum", "time": NOW.timestamp() - 100}
         runner.cycle()
         self.assertEqual(runner.posts, [])
@@ -777,9 +1009,9 @@ class DeribitRiskTests(StateCase):
         self.addCleanup(reloaded.close)
         restarted = Harness(reloaded)
         restarted.positions = [self.position(qty="0.8")]
-        restarted.market.quotes[BTC] = quote(bid=110, ask=111)
+        restarted.market.quotes[BTC] = quote(bid=113, ask=114)
         restarted.cycle()
-        self.assertAlmostEqual(reloaded.data["entries"][BTC]["peak_pnl"], 0.15)
+        self.assertAlmostEqual(reloaded.data["entries"][BTC]["peak_pnl"], 0.20)
         self.assertEqual(float(restarted.posts[0]["qty"]), 0.8)
 
     def test_partial_buy_peak_survives_filled_or_cancelled_terminal_readback(self):
@@ -792,15 +1024,15 @@ class DeribitRiskTests(StateCase):
                 runner = self.runner()
                 self.assertTrue(runner.submit(bot.contract(BTC), "buy", 1, quote(), NOW, "momentum"))
                 runner.orders[0].update(status="accepted", filled_qty="0.5")
-                runner.positions = [self.position(qty="0.5", mark="115")]
+                runner.positions = [self.position(qty="0.5", mark="120")]
                 runner.cycle()
-                self.assertAlmostEqual(self.state.data["entries"][BTC]["peak_pnl"], 0.15)
+                self.assertAlmostEqual(self.state.data["entries"][BTC]["peak_pnl"], 0.20)
                 runner.orders[0].update(status=terminal, filled_qty="0.5")
                 runner.clock = lambda: NOW + timedelta(seconds=60)
-                runner.market.quotes[BTC] = quote(now=runner.clock(), bid=110, ask=111)
-                runner.positions[0]["mark_price"] = "110"
+                runner.market.quotes[BTC] = quote(now=runner.clock(), bid=113, ask=114)
+                runner.positions[0]["mark_price"] = "113"
                 runner.cycle()
-                self.assertAlmostEqual(self.state.data["entries"][BTC]["peak_pnl"], 0.15)
+                self.assertAlmostEqual(self.state.data["entries"][BTC]["peak_pnl"], 0.20)
                 self.assertEqual(len(runner.posts), 2)
                 self.assertEqual((runner.posts[-1]["symbol"], runner.posts[-1]["side"]), (BTC, "sell"))
 
@@ -822,9 +1054,9 @@ class DeribitRiskTests(StateCase):
     def test_invalid_cost_does_not_update_peak_or_trigger_false_trailing_exit(self):
         runner = self.runner()
         runner.positions = [self.position(cost="0")]
-        self.state.data["entries"][BTC] = {"purpose": "momentum", "time": NOW.timestamp(), "peak_pnl": 0.15}
+        self.state.data["entries"][BTC] = {"purpose": "momentum", "time": NOW.timestamp(), "peak_pnl": 0.20}
         runner.cycle()
-        self.assertEqual(self.state.data["entries"][BTC]["peak_pnl"], 0.15)
+        self.assertEqual(self.state.data["entries"][BTC]["peak_pnl"], 0.20)
         self.assertEqual(runner.posts, [])
 
     def test_risk_exit_accepts_ten_percent_spread_and_falls_back_on_feed_failure(self):
@@ -834,9 +1066,9 @@ class DeribitRiskTests(StateCase):
                 self.state.data["entries"] = {}
                 runner = self.runner()
                 runner.positions = [self.position(mark="100")]
-                runner.market.quotes[BTC] = quote(bid=90, ask=90 * 2.1 / 1.9)
+                runner.market.quotes[BTC] = quote(bid=86, ask=86 * 2.1 / 1.9)
                 if unavailable:
-                    runner.positions[0]["mark_price"] = "90"
+                    runner.positions[0]["mark_price"] = "86"
                 with patch.object(runner.market, "ticker", side_effect=bot.TransportError()) if unavailable else \
                         patch.object(runner.market, "ticker", wraps=runner.market.ticker):
                     runner.cycle()
