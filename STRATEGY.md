@@ -3,7 +3,7 @@
 Spread-aware directional long options, not short-volatility carry. Optimize for small,
 repeatable risk rather than chasing raw P&L; a positive MPPM score is not guaranteed.
 
-## Round 4 universe and signal
+## Round 4 universe and signal retained by Round 5
 
 - Discover USDC-settled BTC/ETH options from Deribit's public book summaries; retain
   contracts expiring after the race deadline, favoring January 2027. Rank near-ATM
@@ -17,7 +17,7 @@ repeatable risk rather than chasing raw P&L; a positive MPPM score is not guaran
   -5 through 120 seconds, absolute delta 0.25–0.75 and positive mark IV/index.
 - Primary history comes from Deribit's public `get_tradingview_chart_data`, with
   `resolution=5`, for `BTC_USDC-PERPETUAL` / `ETH_USDC-PERPETUAL`. Request from
-  `now - 320 * 300` seconds through `now` (timestamps in milliseconds). Retain
+  `now - 600 * 300` seconds through `now` (timestamps in milliseconds). Retain
   finite positive float closes only after `result.status == "ok"`; malformed or
   empty responses raise `TransportError`. Cache successes per underlying for 240
   seconds. No credentials, order calls, external dependencies or synthetic bars.
@@ -35,7 +35,8 @@ repeatable risk rather than chasing raw P&L; a positive MPPM score is not guaran
   candle-completion timestamps; the strict one-bar delay below describes research
   execution, not an added delay in the live loop.
 - When fetching candles raises `TransportError`, or fewer than 289 bars are
-  available, retain the existing live-tick `signal()` unchanged. Persist up to 64
+  available, retain the existing live-tick `signal()` unchanged to form a candidate;
+  the Round 5 volatility gate below still applies. Persist up to 64
   ticks of option mid, underlying index and IV per contract, at least 45 seconds
   apart. Record positive index/IV observations even during temporarily wide spreads
   or out-of-band delta; entry spread/delta gates still apply. Fallback warmup needs
@@ -51,7 +52,56 @@ repeatable risk rather than chasing raw P&L; a positive MPPM score is not guaran
   momentum entry. Current IV must be <= 1.08 times the average of prior positive
   history IVs. Never open a short option.
 
-## Historical validation and live diagnosis
+## Round 5 realized-versus-implied volatility entry gate
+
+- Compute annualized realized volatility from the latest 577 finite positive
+  perpetual closes: 576 five-minute log returns over 48 hours.
+  `RV = sqrt(mean(log(close[i] / close[i-1]) ** 2)) * sqrt(365 * 288)`.
+  This is RMS log-return volatility, without demeaning the returns. The 600-bar
+  request supplies history for this gate without changing the breakout's 300-bar
+  EMA inputs, the existing candle filtering, or its per-underlying 240-second cache.
+- Only when a directional signal exists, fetch public, unauthenticated Deribit
+  `get_volatility_index_data`, using `currency=c.underlying` (`BTC` or `ETH`),
+  `start_timestamp` / `end_timestamp` for the last four hours in milliseconds, and
+  `resolution=3600`. From `result.data` OHLC rows, select the latest completed hour:
+  `timestamp_ms + 3600000 <= now_ms`. Require finite positive values, and use
+  `DVOL = close / 100` to match RV's annualized fractional units.
+- Reject a selected DVOL candle if it ended more than two hours ago. Cache
+  successful values per underlying for 240 seconds and failures for 60 seconds;
+  cache hits must still satisfy candle freshness. Incomplete candles are never
+  used, and an invalid latest completed close cannot be replaced by an older one.
+- A directional entry is allowed only when `RV >= 0.85 * DVOL`; equality passes.
+  Apply this to both primary breakout and fallback momentum candidates, and to
+  recovery retransmission of pending Deribit `momentum` buys. If the gate rejects
+  or required data are missing, malformed or stale, set directional action to zero.
+  A blocked primary signal must not retry the fallback directional signal.
+- The existing fallback still forms a signal on candle loss or fewer than 289
+  bars, but cannot authorize a directional entry without the 577 closes needed
+  for RV. Live ticks are not substituted for 48-hour candle history.
+- This gate is entry-only: leave existing exits, open-position management, sizing,
+  risk limits, US participation and persistent state unchanged. Minimum-size
+  `micro` participation probes remain exempt from RV/DVOL, subject to their own
+  unchanged warmup, spread, IV, delta, size, cooldown and risk checks. A rejected
+  directional candidate may still qualify for such a separately checked probe.
+
+## Round 5 chronological backtest
+
+The supplied candidate improved daily MPPM(gamma=10) against the baseline on each
+of three chronological splits. Values below are baseline -> Round 5:
+
+| Split | Daily MPPM(gamma=10) | Return | Max drawdown | Fills |
+| --- | --- | --- | --- | --- |
+| Train | -0.04133 -> +0.01604 | -0.6803% -> +0.3445% | 1.624% -> 0.901% | 144 -> 114 |
+| Validation | +0.03598 -> +0.06030 | +0.4207% -> +0.6393% | 1.031% -> 1.031% | 104 -> 100 |
+| Holdout | +0.22369 -> +0.28151 | +2.2748% -> +2.7729% | 1.262% -> 0.978% | 130 -> 100 |
+
+Option prices in this backtest were Black-Scholes approximations, not executable
+historical option bid/ask quotes. These are user-supplied research figures, not
+results reproduced by the unit tests or `--public-check`; no Round 5 split dates
+or backtest artifacts were supplied. Backtests do not guarantee live results,
+fills, execution costs or a positive competition score.
+
+## Earlier Round 4 validation and live diagnosis
 
 The supplied research covered 56 chronological days of Deribit five-minute data,
 split into 28 days Train followed by 28 days OOS, with a strict one-bar execution
@@ -177,7 +227,8 @@ for a newly selected option to warm up. Wide-spread quotes still cannot open tra
 - With fewer than 12 real window option fills after warmup, minimum-size Deribit
   probes may use <= 0.1% equity, at least 30 minutes apart globally, with the longer
   60-minute per-root entry/close cooldown also binding. These participation-only
-  probes do not require momentum confirmation, but still require 20 ticks spanning
+  probes do not require momentum confirmation or the Round 5 RV/DVOL gate, but
+  still require 20 ticks spanning
   15 minutes, stable IV, spread <= 2.5%, delta bounds and all position/premium caps.
   Probes close after five minutes. Spread/fees and quantity minima
   can block participation; no fill is fabricated and cash preservation takes priority.
@@ -191,7 +242,8 @@ for a newly selected option to warm up. Wide-spread quotes still cannot open tra
 - Missing Deribit buys retain conservative live-tick warmup, gap/freshness, IV,
   delta and index eligibility checks; `momentum` replays require the unchanged
   fallback `signal()` to still qualify, even if candle data selected the original
-  entry. Candle availability alone cannot bypass recovery warmup.
+  entry, and must also pass the Round 5 RV/DVOL gate with available, fresh data.
+  Candle availability alone cannot bypass recovery warmup.
   A partial buy's terminal readback preserves any peak already observed while it
   was working, just as a partial close preserves exit metadata.
 - Sequence-paginated fills are filtered locally by race timestamps and asset class.

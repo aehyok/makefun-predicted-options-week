@@ -41,12 +41,18 @@ class FakeMarket:
         self.quotes = {BTC: quote(), ETH: quote(index=1600, delta=-0.5),
                        US: quote(bid=1.99, ask=2.01, index=600)}
         self.contracts = []
+        self.closes = {}
 
     def ticker(self, symbol, now):
         return self.quotes[symbol]
 
     def candles(self, underlying, now):
-        raise bot.TransportError()  # Legacy fixtures exercise the live-tick fallback.
+        if underlying not in self.closes:
+            raise bot.TransportError()  # Missing history unless a test supplies it.
+        return self.closes[underlying]
+
+    def dvol(self, underlying, now):
+        return 0.3  # Deterministic annualized fraction, not a live quote.
 
     def us_quote(self, symbol, now):
         return self.quotes.get(symbol)
@@ -243,7 +249,7 @@ class CandleTests(unittest.TestCase):
                          ("https", "deribit.invalid", "/api/v2/public/get_tradingview_chart_data"))
         self.assertEqual(parse_qs(url.query), {
             "instrument_name": ["BTC_USDC-PERPETUAL"], "resolution": ["5"],
-            "start_timestamp": [str(int((NOW.timestamp() - 320 * 300) * 1000))],
+            "start_timestamp": [str(int((NOW.timestamp() - 600 * 300) * 1000))],
             "end_timestamp": [str(int(NOW.timestamp() * 1000))]})
         request.assert_called_once_with(request.call_args.args[0])
         self.assertEqual(self.market.candle_cache["BTC"], (NOW.timestamp(), closes))
@@ -732,6 +738,7 @@ class DeribitRiskTests(StateCase):
     def test_momentum_cycle_sizes_at_seven_tenths_percent_and_selects_only_one_side(self):
         runner = self.runner()
         runner.market.quotes[BTC_PUT] = quote(delta=-0.5)
+        runner.market.closes = {"BTC": trend_closes(count=600), "ETH": trend_closes(-1, count=600)}
         self.state.data["universe"] = [BTC, BTC_PUT, ETH]
         self.state.data["history"].update({BTC: trend_history(), BTC_PUT: trend_history(-1),
                                             ETH: trend_history(-1)})
@@ -752,7 +759,7 @@ class DeribitRiskTests(StateCase):
     def test_cycle_uses_candle_breakout_without_live_tick_warmup(self):
         runner = self.runner()
         self.state.data["universe"] = [BTC]
-        closes = trend_closes()
+        closes = trend_closes(count=600)
         with patch.object(runner.market, "candles", return_value=closes) as candles, \
                 patch.object(bot, "breakout_signal", wraps=bot.breakout_signal) as breakout, \
                 patch.object(bot, "signal", side_effect=AssertionError("no tick fallback")):
@@ -780,13 +787,16 @@ class DeribitRiskTests(StateCase):
         runner = self.runner()
         self.state.data["universe"] = [BTC]
         self.state.data["history"][BTC] = trend_history()
+        # Isolate fallback routing here; test_vrp_gate covers missing-RV rejection.
         with patch.object(runner.market, "candles", side_effect=bot.TransportError(503)) as candles, \
+                patch.object(runner, "deribit_volatility_allowed", return_value=True) as gate, \
                 patch.object(bot, "breakout_signal", side_effect=AssertionError("no candles")), \
                 patch.object(bot, "signal", wraps=bot.signal) as signal:
             runner.cycle()
         candles.assert_called_once_with("BTC", NOW)
         signal.assert_called_once_with(self.state.data["history"][BTC], runner.market.quotes[BTC],
                                        bot.contract(BTC), NOW)
+        gate.assert_called_once_with(bot.contract(BTC), None, NOW)
         self.assertEqual(len(runner.posts), 1)
         self.assertEqual(self.state.data["pending"]["purpose"], "momentum")
 
@@ -794,11 +804,15 @@ class DeribitRiskTests(StateCase):
         runner = self.runner()
         self.state.data["universe"] = [BTC]
         self.state.data["history"][BTC] = trend_history()
-        with patch.object(runner.market, "candles", return_value=trend_closes(count=288)), \
+        closes = trend_closes(count=288)
+        # Preserve this routing test independently of the fail-closed RV gate.
+        with patch.object(runner.market, "candles", return_value=closes), \
+                patch.object(runner, "deribit_volatility_allowed", return_value=True) as gate, \
                 patch.object(bot, "breakout_signal", side_effect=AssertionError("insufficient bars")), \
                 patch.object(bot, "signal", wraps=bot.signal) as signal:
             runner.cycle()
         signal.assert_called_once()
+        gate.assert_called_once_with(bot.contract(BTC), closes, NOW)
         self.assertEqual(len(runner.posts), 1)
 
     def test_wide_spread_records_history_without_entry_or_warmup_reset(self):
@@ -806,7 +820,7 @@ class DeribitRiskTests(StateCase):
         self.state.data.update(universe=[BTC], last_micro=0)
         self.state.data["history"][BTC] = trend_history()[:-1]
         original = [tick[:] for tick in self.state.data["history"][BTC]]
-        with patch.object(runner.market, "candles", return_value=trend_closes()) as candles, \
+        with patch.object(runner.market, "candles", return_value=trend_closes(count=600)) as candles, \
                 patch.object(bot, "breakout_signal", wraps=bot.breakout_signal) as breakout, \
                 patch.object(bot, "signal", wraps=bot.signal) as signal:
             for minutes in range(7):
@@ -1038,6 +1052,7 @@ class DeribitRiskTests(StateCase):
 
     def test_momentum_replay_requires_current_conviction_and_warmup(self):
         runner = self.runner()
+        runner.market.closes["BTC"] = trend_closes(count=600)
         self.state.data["history"][BTC] = trend_history()
         runner.submit_error = True
         runner.submit(bot.contract(BTC), "buy", 1, quote(), NOW, "momentum")

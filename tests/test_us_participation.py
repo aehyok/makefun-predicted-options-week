@@ -9,7 +9,7 @@ from unittest.mock import patch
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlsplit
 
-from tests.test_options_bot import BTC, ETH, NOW, US, Harness, StateCase, bot, trend_history
+from tests.test_options_bot import BTC, ETH, NOW, US, Harness, StateCase, bot, trend_closes, trend_history
 
 
 def anchor_html(price="600", uid="SPY"):
@@ -509,6 +509,7 @@ class USRegressionTests(USCase):
 
     def test_us_position_does_not_consume_deribit_total_position_cap(self):
         runner = self.runner()
+        runner.market.closes["ETH"] = trend_closes(-1, count=600)
         runner.positions = [{"symbol": US, "asset_class": "option", "qty": "1",
                              "mark_price": "2", "avg_cost": "2"},
                             {"symbol": BTC, "asset_class": "option", "qty": "1",

@@ -210,6 +210,18 @@ def breakout_signal(closes, q, c, now, maximum=DERIBIT_ENTRY_MAX_SPREAD):
                  (c.kind == "P" and px < lo and trend < -0.005)) else 0
 
 
+def realized_volatility(closes):
+    """Annualized RMS of 576 five-minute log returns, not demeaned returns."""
+    if not isinstance(closes, (list, tuple)) or len(closes) < 577:
+        return None
+    prices = [number(value) for value in closes[-577:]]
+    if any(value <= 0 for value in prices):
+        return None
+    returns = [math.log(b) - math.log(a) for a, b in zip(prices, prices[1:])]
+    result = math.sqrt(sum(value * value for value in returns) / 576) * math.sqrt(365 * 288)
+    return result if math.isfinite(result) else None
+
+
 def floor_step(qty, step):
     return float((Decimal(str(qty)) / Decimal(str(step))).to_integral_value(
         rounding=ROUND_DOWN) * Decimal(str(step)))
@@ -450,6 +462,7 @@ class Market:
         self.last_ticker = 0.0
         self.anchor_cache = {}
         self.candle_cache = {}
+        self.dvol_cache = {}
 
     def anchor(self, underlying):
         cached = self.anchor_cache.get(underlying)
@@ -477,7 +490,7 @@ class Market:
         cached = self.candle_cache.get(underlying)
         if cached and 0 <= now.timestamp() - cached[0] < 240:
             return cached[1]
-        start_ms = int((now.timestamp() - 320 * 300) * 1000)
+        start_ms = int((now.timestamp() - 600 * 300) * 1000)
         end_ms = int(now.timestamp() * 1000)
         doc = request(self.config.deribit + "/get_tradingview_chart_data?" + urlencode({
             "instrument_name": underlying + "_USDC-PERPETUAL",
@@ -493,6 +506,49 @@ class Market:
             raise TransportError()
         self.candle_cache[underlying] = (now.timestamp(), closes)
         return closes
+
+    def dvol(self, underlying, now):
+        """Public hourly DVOL close, with completion and freshness checked on cache hits."""
+        if underlying not in {"BTC", "ETH"}:
+            raise TransportError()
+        stamp = now.timestamp()
+        cached = self.dvol_cache.get(underlying)
+        if cached and 0 <= stamp - cached[0] < (60 if isinstance(cached[1], TransportError) else 240):
+            _, value, ended = cached
+        else:
+            try:
+                doc = request(self.config.deribit + "/get_volatility_index_data?" + urlencode({
+                    "currency": underlying, "start_timestamp": int((stamp - 4 * 3600) * 1000),
+                    "end_timestamp": int(stamp * 1000), "resolution": 3600}))
+                result = doc.get("result") if isinstance(doc, dict) else None
+                rows = result.get("data") if isinstance(result, dict) else None
+                if not isinstance(rows, list) or not rows:
+                    raise TransportError()
+                completed = []
+                for row in rows:
+                    if not isinstance(row, (list, tuple)) or len(row) != 5:
+                        raise TransportError()
+                    timestamp = number(row[0])
+                    if timestamp <= 0:
+                        raise TransportError()
+                    if timestamp + 3600000 <= stamp * 1000:
+                        completed.append((timestamp, row))
+                if not completed:
+                    raise TransportError()
+                timestamp, row = max(completed, key=lambda item: item[0])
+                if any(number(item) <= 0 for item in row[1:]):
+                    raise TransportError()
+                value, ended = number(row[4]) / 100, (timestamp + 3600000) / 1000
+                if value <= 0 or stamp - ended > 2 * 3600:
+                    raise TransportError()
+            except TransportError as exc:
+                value, ended = exc, 0
+            self.dvol_cache[underlying] = (stamp, value, ended)
+        if isinstance(value, TransportError):
+            raise TransportError(value.status)
+        if not 0 <= stamp - ended <= 2 * 3600:
+            raise TransportError()
+        return value
 
     def universe(self, now):
         if self.config.symbols:
@@ -646,6 +702,17 @@ class Bot:
         return (last is None or last == replay_sent or
                 now.timestamp() - number(last) >= DERIBIT_COOLDOWN_SECONDS)
 
+    def deribit_volatility_allowed(self, c, closes, now):
+        """Fail closed on unavailable RV/DVOL; callers must have a directional signal."""
+        realized = realized_volatility(closes)
+        if realized is None:
+            return False
+        try:
+            implied = number(self.market.dvol(c.underlying, now))
+        except TransportError:
+            return False
+        return implied > 0 and realized >= 0.85 * implied
+
     def deribit_entry_allowed(self, c, qty, ask, now, purpose, replay_sent=None):
         """Fresh send/replay checks; participation probes cannot bypass these caps."""
         data = self.state.data
@@ -740,6 +807,13 @@ class Bot:
                             history = self.state.data["history"].get(c.symbol, [])
                             conviction = (signal(history, q, c, self.clock()) if pending["purpose"] == "momentum"
                                           else signal_ready(history, q, self.clock()))
+                            if conviction and pending["purpose"] == "momentum":
+                                try:
+                                    closes = self.market.candles(c.underlying, self.clock())
+                                except TransportError:
+                                    closes = None
+                                if not self.deribit_volatility_allowed(c, closes, self.clock()):
+                                    conviction = 0
                             eligible = (eligible and conviction and self.deribit_entry_allowed(
                                 c, number(body["qty"]), max(q.ask, number(body.get("limit_price"))),
                                 self.clock(), pending["purpose"], pending["sent"]))
@@ -1181,6 +1255,8 @@ class Bot:
                 closes = None
             action = (breakout_signal(closes, q, c, now) if closes is not None and len(closes) >= 289
                       else signal(history, q, c, now))
+            if action and not self.deribit_volatility_allowed(c, closes, now):
+                action = 0  # Do not retry a different directional signal after a rejected gate.
             stable_iv = signal_ready(history, q, now)
             # Preserve five equity points for the mandatory one-contract US leg.
             reserved_gross = premium_gross + (equity * 0.05 if not us_fills else 0)
